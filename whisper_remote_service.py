@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -131,9 +132,10 @@ def run_process(job_id: str, args: list[str], progress_stage: str | None = None)
             job["percent"] = None
 
     assert process.stdout is not None
-    max_progress_percent: int | None = None
+    last_progress_time = time.time()
     for raw_line in process.stdout:
         line = raw_line.rstrip()
+        now = time.time()
         if line.startswith("KOTOBA_PROGRESS "):
             event = dict(PROGRESS_RE.findall(line))
             with jobs_lock:
@@ -147,9 +149,8 @@ def run_process(job_id: str, args: list[str], progress_stage: str | None = None)
             if progress_stage:
                 percent = parse_tqdm_percent(line)
                 if percent is not None:
-                    if max_progress_percent is None or percent > max_progress_percent:
-                        max_progress_percent = percent
-                    set_job_progress(job_id, progress_stage, max_progress_percent)
+                    last_progress_time = now
+                    set_job_progress(job_id, progress_stage, percent)
             append_job_log(job_id, line)
 
     code = process.wait()
@@ -176,6 +177,7 @@ def separate_vocals(job_id: str, input_path: Path, job_dir: Path, query: dict[st
     overlap = query_value(query, "demucs_overlap", "0.25")
     demucs_root = job_dir / "demucs"
     set_job_progress(job_id, "separating")
+    set_job_progress(job_id, "separating")
     code = run_process(
         job_id,
         [
@@ -193,6 +195,8 @@ def separate_vocals(job_id: str, input_path: Path, job_dir: Path, query: dict[st
     )
     if code != 0:
         raise RuntimeError(f"Demucs exited with code {code}")
+
+    # Demucs done, move to normalization
 
     vocals = demucs_root / model / input_path.stem / "vocals.wav"
     if not vocals.exists():
