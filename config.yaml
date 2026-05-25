@@ -1,0 +1,92 @@
+# Subber configuration — all defaults in one place.
+# Every value can be overridden by an environment variable (env var wins over YAML).
+
+whisper:
+  remote:
+    host: "192.168.1.6"
+    port: 8082
+    user: "lidan"
+    tunnel_port: 18082
+    prefer: true
+    require: true
+    remote_root: ""
+  model:
+    repo: "ggerganov/whisper.cpp"
+    file: "ggml-large-v3.bin"
+  vad:
+    repo: "ggml-org/whisper-vad"
+    file: "ggml-silero-v6.2.0.bin"
+  language: "ja"
+  no_gpu: false
+  extra_args: "-bo 8 -bs 8 -sow -ml 42 -sns"
+  quality:
+    threshold: 0.25
+    min_silence_ms: 300
+    speech_pad_ms: 600
+    duplicate_window_ms: 1500
+    max_subtitle_seconds: 7
+
+demucs:
+  enable: true
+  model: "htdemucs_ft"
+  shifts: 1
+  overlap: 0.25
+
+audio:
+  filter: ""
+
+translate:
+  remote:
+    host: "192.168.1.6"
+    port: 8081
+    user: "lidan"
+    tunnel_port: 18081
+    prefer: true
+    require: false
+    wait_seconds: 90
+    stop_on_exit: false
+  model:
+    repo: "tencent/HY-MT1.5-7B-GGUF"
+    file: "HY-MT1.5-7B-Q8_0.gguf"
+    alias: "hy-mt1.5-7b"
+  server:
+    auto_start: true
+    host: "127.0.0.1"
+    port: 8081
+    ctx: 32768
+    gpu_layers: "auto"
+    wait_seconds: 180
+    log: "./translate_server.log"
+  batch:
+    full_text_first: false
+    target_tokens: 12000
+    input_token_budget: 22528
+    context_reserve_tokens: 2048
+    max_batch_size: 120
+    max_tokens: "auto"
+    max_output_tokens: 24576
+    min_output_tokens: 1024
+    stream: true
+    prompt_overhead_tokens: 360
+    partial_retry_ratio: 0.10
+    partial_retry_min_missing: 8
+  dialogue:
+    gap_seconds: 2.0
+    hard_gap_seconds: 6.0
+    prev_context_lines: 12
+    next_context_lines: 6
+  generation:
+    temperature: 0.2
+    top_p: 0.9
+    top_k: 20
+    repeat_penalty: 1.05
+
+# Remote-side paths — populated by deploy_windows.py / deploy_macos.py.
+# The deploy script outputs these values after auto-detecting the environment.
+remote_paths:
+  whisper_root: ""
+  models_dir: ""
+  demucs_python: ""
+  demucs_jobs: ""
+  translate_start_script: ""
+  translate_stop_script: ""

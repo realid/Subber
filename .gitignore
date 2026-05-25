@@ -1,0 +1,32 @@
+# Python virtual environment
+.venv/
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
+
+# Large media files
+*.avi
+*.wav
+
+# Generated subtitle output
+*.srt
+*.srt.old
+
+# Generated test samples
+samples/
+
+# Runtime logs
+*.log
+
+# Python packaging artifacts
+*.egg-info/
+
+# Backup files
+*.bak
+
+# Claude Code
+.claude/

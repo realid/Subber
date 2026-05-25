@@ -1,0 +1,19 @@
+[project]
+name = "subber"
+version = "0.1.0"
+description = "Generate Chinese subtitles from videos in any language."
+requires-python = ">=3.11"
+dependencies = [
+  "openai>=1.0.0",
+  "pyyaml>=6.0",
+  "rich>=13.0.0",
+]
+
+[project.scripts]
+subber = "subber.cli:main"
+
+[tool.setuptools.packages.find]
+exclude = ["samples*"]
+
+[tool.ruff]
+line-length = 96
