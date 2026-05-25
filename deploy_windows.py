@@ -438,7 +438,7 @@ def main():
 
     # 7. Firewall
     print("\n[7/8] 配置 Windows 防火墙")
-    for port, name in [(8082, "Kotoba Whisper 8082"), (8081, "Kotoba Translate 8081")]:
+    for port, name in [(8082, "Subber Whisper 8082"), (8081, "Subber Translate 8081")]:
         result = _ps_runcode(ssh_target, f"""$rule = Get-NetFirewallRule -DisplayName '{name}' -ErrorAction SilentlyContinue
 if ($rule) {{ Write-Output 'exists' }} else {{
     New-NetFirewallRule -DisplayName '{name}' -Direction Inbound -Protocol TCP -LocalPort {port} -Action Allow | Out-Null
