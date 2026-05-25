@@ -91,7 +91,11 @@ def safe_audio_ext(value: str) -> str:
 def job_public(job: dict[str, object]) -> dict[str, object]:
     public = {
         key: job.get(key)
-        for key in ("id", "state", "stage", "percent", "error", "logs", "directory", "audio_ready")
+        for key in (
+            "id", "state", "stage", "percent", "error", "logs", "directory", "audio_ready",
+            "segment_index", "segment_total", "segment_start_seconds", "segment_end_seconds",
+            "segment_completed",
+        )
     }
     if isinstance(public.get("logs"), list):
         public["logs"] = list(public["logs"])
@@ -150,6 +154,24 @@ def append_job_log(job_id: str, line: str) -> None:
             payload = json.loads(line)
         except json.JSONDecodeError:
             return
+        event = str(payload.get("event") or "")
+        with jobs_lock:
+            job = jobs.get(job_id)
+            if job:
+                if event == "segments_built":
+                    job["segment_total"] = int(payload.get("count") or 0)
+                    job["segment_index"] = 0
+                    job["segment_completed"] = 0
+                    job["segment_start_seconds"] = None
+                    job["segment_end_seconds"] = None
+                elif event == "segment_start":
+                    job["segment_index"] = int(payload.get("index") or 0)
+                    job["segment_total"] = int(payload.get("total") or job.get("segment_total") or 0)
+                    job["segment_start_seconds"] = payload.get("start_seconds")
+                    job["segment_end_seconds"] = payload.get("end_seconds")
+                elif event == "segment_complete":
+                    job["segment_completed"] = int(payload.get("index") or job.get("segment_completed") or 0)
+                    job["segment_total"] = int(payload.get("total") or job.get("segment_total") or 0)
         level_name = str(payload.get("level") or "info").upper()
         level = getattr(logging, level_name, logging.INFO)
         log_event(
@@ -341,12 +363,24 @@ def run_process(job_id: str, args: list[str], progress_stage: str | None = None)
                 job["stage"] = event.get("stage", job.get("stage", "running"))
                 if "percent" in event:
                     job["percent"] = int(event["percent"])
+                if "segment_index" in event:
+                    job["segment_index"] = int(event["segment_index"])
+                if "segment_total" in event:
+                    job["segment_total"] = int(event["segment_total"])
+                if "segment_start_seconds" in event:
+                    job["segment_start_seconds"] = float(event["segment_start_seconds"])
+                if "segment_end_seconds" in event:
+                    job["segment_end_seconds"] = float(event["segment_end_seconds"])
             log_event(
                 logging.INFO,
                 "child_progress",
                 job_id=job_id,
                 stage=event.get("stage"),
                 percent=event.get("percent"),
+                segment_index=event.get("segment_index"),
+                segment_total=event.get("segment_total"),
+                segment_start_seconds=event.get("segment_start_seconds"),
+                segment_end_seconds=event.get("segment_end_seconds"),
             )
         elif line:
             if progress_stage:
@@ -737,6 +771,8 @@ async def create_job(request: Request) -> dict[str, str]:
         "id": job_id, "state": "queued", "stage": "queued", "percent": None,
         "error": "", "logs": [],
         "directory": str(job_dir), "output": str(output_path), "audio": "", "audio_ready": False,
+        "segment_index": 0, "segment_total": 0,
+        "segment_start_seconds": None, "segment_end_seconds": None, "segment_completed": 0,
         "process": None,
     }
     with jobs_lock:

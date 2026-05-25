@@ -481,7 +481,14 @@ def run_whisper(wav_path: str, output_srt: str, args: argparse.Namespace) -> Non
             )
             if args.progress_events:
                 overall = int(segment.index * 100 / max(1, len(segments)))
-                print(f"KOTOBA_PROGRESS stage=transcribing percent={overall}", flush=True)
+                print(
+                    "KOTOBA_PROGRESS "
+                    f"stage=transcribing percent={overall} "
+                    f"segment_index={segment.index + 1} segment_total={len(segments)} "
+                    f"segment_start_seconds={segment.start_s:.3f} "
+                    f"segment_end_seconds={segment.end_s:.3f}",
+                    flush=True,
+                )
             extract_segment(wav_path, segment, segment_wav)
             progress_base = segment.index * 100 / max(1, len(segments))
             progress_span = 100 / max(1, len(segments))

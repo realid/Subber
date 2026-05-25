@@ -77,6 +77,31 @@ def format_duration(seconds: float) -> str:
     return f"{minutes:02d}:{secs:02d}"
 
 
+def format_clock(seconds: object) -> str:
+    try:
+        total = max(0, int(float(seconds)))
+    except (TypeError, ValueError):
+        return "--:--"
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def segment_description(state: dict[str, object], fallback: str) -> str:
+    try:
+        index = int(state.get("segment_index") or 0)
+        total = int(state.get("segment_total") or 0)
+    except (TypeError, ValueError):
+        return fallback
+    if total <= 1 or index <= 0:
+        return fallback
+    start = format_clock(state.get("segment_start_seconds"))
+    end = format_clock(state.get("segment_end_seconds"))
+    return f"{fallback} {index}/{total} {start}-{end}"
+
+
 def is_retryable_http_error(exc: Exception) -> bool:
     if isinstance(exc, httpx.RequestError):
         return True
@@ -506,6 +531,8 @@ def main() -> int:
                 description = "远端音频准备"
             else:
                 description = stage_description(stage)
+            if stage == "transcribing":
+                description = segment_description(state, description)
             if stage in {"loading", "vad", "transcribing"} and not whisper_section_printed:
                 print_section("听译", args.ui_whisper_step)
                 whisper_section_printed = True
