@@ -23,9 +23,6 @@ from .config import Config, config, load_config
 _console = Console() if Console is not None and sys.stderr.isatty() else None
 _script_dir = Path(__file__).resolve().parent.parent
 _step_index = 0
-_step_times: list[tuple[str, float]] = []
-_child_pids: list[int] = []
-_interrupted = False
 
 VERSION = "0.1.0"
 
@@ -114,37 +111,13 @@ def _run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(args, check=True, **kwargs)  # type: ignore[call-overload]
     except subprocess.CalledProcessError as e:
-        _fail(f"命令失败: {' '.join(args)} (exit {e.returncode})")
+        msg = (e.stderr or "").strip()
+        if not msg:
+            msg = f"exit {e.returncode}"
+        if len(msg) > 300:
+            msg = msg[:300] + "..."
+        _fail(msg)
         raise
-
-
-def _run_child(args: list[str], **kwargs: object) -> subprocess.Popen:
-    kwargs.setdefault("stdout", sys.stderr)
-    kwargs.setdefault("stderr", subprocess.STDOUT)
-    proc = subprocess.Popen(args, **kwargs)  # type: ignore[call-overload]
-    _child_pids.append(proc.pid)
-    return proc
-
-
-def _ssh_target(host: str, user: str) -> str:
-    return f"{user}@{host}"
-
-
-def _ssh(host: str, user: str, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
-           _ssh_target(host, user), *args]
-    return subprocess.run(cmd, check=check, stdout=sys.stderr, stderr=subprocess.STDOUT)
-
-
-def _ssh_background(host: str, user: str, *args: str) -> subprocess.Popen:
-    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
-           "-o", "ExitOnForwardFailure=yes", "-N",
-           _ssh_target(host, user), *args]
-    return _run_child(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
-def _scp(local: str, remote_target: str) -> None:
-    _run(["scp", local, remote_target])
 
 
 def _http_get(url: str) -> httpx.Response:
@@ -184,8 +157,6 @@ def _extract_audio(input_path: str, wav_path: str, cfg: Config) -> None:
     demucs_enabled = cfg.demucs.enable and cfg.whisper.remote.prefer
     if demucs_enabled:
         _step("提取高质量 WAV")
-        _info(f"输出: {wav_path}")
-        _info("格式: 48k stereo PCM，供远程 Demucs 人声分离")
         ffmpeg_args: list[str] = []
         if cfg.audio.filter:
             ffmpeg_args += ["-af", cfg.audio.filter]
@@ -195,7 +166,6 @@ def _extract_audio(input_path: str, wav_path: str, cfg: Config) -> None:
         _ok("高质量音频提取完成")
     else:
         _step("提取 16k mono WAV")
-        _info(f"输出: {wav_path}")
         ffmpeg_args = []
         if cfg.audio.filter:
             ffmpeg_args += ["-af", cfg.audio.filter]
@@ -205,83 +175,41 @@ def _extract_audio(input_path: str, wav_path: str, cfg: Config) -> None:
         _ok("音频提取完成")
 
 
-# ── whisper service ────────────────────────────────────────────────
+# ── service health ─────────────────────────────────────────────────
 
-def _whisper_service_ready(url: str) -> bool:
+def _whisper_ready(cfg: Config) -> str | None:
+    """Check if remote Whisper service is reachable. Returns API URL or None."""
+    url = f"http://{cfg.whisper.remote.host}:{cfg.whisper.remote.port}"
     try:
-        resp = _http_get(f"{url.rstrip('/')}/health")
-        return resp.status_code == 200
+        resp = _http_get(f"{url}/health")
+        if resp.status_code == 200:
+            return url
     except Exception:
-        return False
+        pass
+    return None
 
 
-def _start_whisper_tunnel(cfg: Config) -> str:
-    tunnel_url = f"http://127.0.0.1:{cfg.whisper.remote.tunnel_port}"
-    if _whisper_service_ready(tunnel_url):
-        return tunnel_url
-    wc = cfg.whisper.remote
-    _info(f"建立远程听译服务 SSH 隧道: {wc.user}@{wc.host}")
-    proc = _ssh_background(
-        wc.host, wc.user,
-        "-L", f"127.0.0.1:{wc.tunnel_port}:127.0.0.1:{wc.port}",
-    )
-    time.sleep(1)
-    return tunnel_url
+def _translate_ready(cfg: Config) -> str | None:
+    """Check if remote translate API is reachable. Returns API URL or None."""
+    url = f"http://{cfg.translate.remote.host}:{cfg.translate.remote.port}/v1"
+    try:
+        resp = _http_get(f"{url}/models")
+        if resp.status_code == 200:
+            return url
+    except Exception:
+        pass
+    return None
 
 
-def _deploy_whisper_service(cfg: Config) -> str:
-    wc = cfg.whisper.remote
-    rp = cfg.remote_paths
-    base_url = f"http://{wc.host}:{wc.port}"
-
-    if _whisper_service_ready(base_url):
-        _ok(f"远程听译服务已就绪: {base_url}")
-        return base_url
-
-    local_service = _script_dir / "whisper_remote_service.py"
-    local_start = _script_dir / "start_whisper_service.ps1"
-    local_transcribe = _script_dir / "transcribe_srt_chunked.py"
-    if not local_service.is_file() or not local_start.is_file() or not local_transcribe.is_file():
-        _fail("找不到远程听译服务或听译脚本。")
-        sys.exit(1)
-
-    target = _ssh_target(wc.host, wc.user)
-    _info(f"部署并启动远程听译服务: {target}")
-    remote_root = rp.whisper_root
-    _scp(str(local_service), f"{target}:{remote_root}/whisper_remote_service.py")
-    _scp(str(local_transcribe), f"{target}:{remote_root}/transcribe_srt_chunked.py")
-    _scp(str(local_start), f"{target}:{remote_root}/start_whisper_service.ps1")
-
-    _ssh(wc.host, wc.user,
-         f"powershell -NoProfile -ExecutionPolicy Bypass -File '{remote_root}/start_whisper_service.ps1'")
-
-    for _ in range(20):
-        if _whisper_service_ready(base_url):
-            _ok(f"远程听译服务已就绪: {base_url}")
-            return base_url
-        time.sleep(1)
-
-    _warn("远程听译服务直连不可用，尝试 SSH 隧道。")
-    tunnel_url = _start_whisper_tunnel(cfg)
-    for _ in range(5):
-        if _whisper_service_ready(tunnel_url):
-            _ok(f"远程听译服务隧道已就绪: {tunnel_url}")
-            return tunnel_url
-        time.sleep(1)
-
-    _fail(f"远程听译服务未能连接: {base_url}")
-    sys.exit(1)
-
+# ── whisper ────────────────────────────────────────────────────────
 
 def _run_remote_whisper(wav_path: str, ja_srt_path: str, cfg: Config) -> None:
-    api_url = _deploy_whisper_service(cfg)
-    _info(f"调用远程听译服务: {api_url}")
-
     client_script = _script_dir / "subber" / "remote_whisper_client.py"
     wq = cfg.whisper.quality
     dc = cfg.demucs
     args: list[str] = [
-        _PYTHON_BIN, str(client_script), api_url, wav_path, ja_srt_path,
+        _PYTHON_BIN, str(client_script), f"http://{cfg.whisper.remote.host}:{cfg.whisper.remote.port}",
+        wav_path, ja_srt_path,
         "--model", cfg.whisper.model.file,
         "--vad-model", cfg.whisper.vad.file,
         "--language", cfg.whisper.language,
@@ -317,7 +245,7 @@ def _run_local_whisper(wav_path: str, ja_srt_path: str, cfg: Config) -> None:
     _step("识别字幕")
     transcribe_script = _script_dir / "transcribe_srt_chunked.py"
     if not transcribe_script.is_file():
-        _fail(f"找不到整段听译脚本: {transcribe_script}")
+        _fail(f"找不到听译脚本: {transcribe_script}")
         sys.exit(1)
 
     wq = cfg.whisper.quality
@@ -339,189 +267,43 @@ def _run_local_whisper(wav_path: str, ja_srt_path: str, cfg: Config) -> None:
     _run(args)
 
 
-# ── translate service ──────────────────────────────────────────────
+# ── translate ──────────────────────────────────────────────────────
 
-def _translate_api_ready(url: str) -> bool:
-    try:
-        resp = _http_get(f"{url.rstrip('/')}/models")
-        return resp.status_code == 200
-    except Exception:
-        return False
+def _ensure_translate_api(cfg: Config) -> str:
+    """Find a working translate API. Returns its base URL."""
+    host = cfg.translate.remote.host
+    port = cfg.translate.remote.port
 
-
-def _translate_api_ready_with_retries(url: str, attempts: int = 3, delay: float = 1.0) -> bool:
-    for _ in range(attempts):
-        if _translate_api_ready(url):
-            return True
-        time.sleep(delay)
-    return False
-
-
-def _start_remote_translate(cfg: Config) -> str | None:
-    tc = cfg.translate.remote
-    rp = cfg.remote_paths
-    remote_url = f"http://{tc.host}:{tc.port}/v1"
-
-    if _translate_api_ready_with_retries(remote_url, 3, 1):
-        _ok(f"远程翻译模型服务已就绪: {remote_url}")
+    remote_url = f"http://{host}:{port}/v1"
+    if _translate_ready(cfg):
+        _ok(f"翻译服务已就绪: {remote_url}")
         return remote_url
 
-    _info(f"远程翻译服务不可用，尝试启动: {tc.user}@{tc.host}")
-    result = _ssh(
-        tc.host, tc.user,
-        f"powershell -NoProfile -ExecutionPolicy Bypass -File '{rp.translate_start_script}'",
-        check=False,
+    _fail(
+        f"翻译服务不可达: {remote_url}\n"
+        f"  请先在 {host} 上运行部署脚本:\n"
+        f"    python3 deploy_windows.py {host}\n"
+        f"  或设置 TRANSLATE_REQUIRE_REMOTE=0 使用本地翻译"
     )
-    if result.returncode != 0:
-        _warn("无法通过 SSH 启动远程翻译服务，将回退本地。")
-        return None
-
-    for _ in range(tc.wait_seconds):
-        if _translate_api_ready(remote_url):
-            _ok(f"远程翻译模型服务已就绪: {remote_url}")
-            return remote_url
-        time.sleep(1)
-
-    _warn("等待远程翻译服务超时，将回退本地。")
-    return None
-
-
-def _start_local_translate_server(cfg: Config) -> str:
-    tc = cfg.translate
-    local_url = f"http://{tc.server.host}:{tc.server.port}/v1"
-
-    if _translate_api_ready(local_url):
-        _ok(f"翻译模型服务已就绪: {local_url}")
-        return local_url
-
-    if not _check_cmd("curl"):
-        _fail("找不到命令: curl，无法检测翻译服务状态。")
-        sys.exit(1)
-
-    _info("启动翻译模型服务...")
-    log_path = Path(tc.server.log)
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-
-    custom_cmd = os.getenv("TRANSLATE_SERVER_CMD")
-    if custom_cmd:
-        log_fh = log_path.open("w")
-        proc = subprocess.Popen(
-            ["bash", "-lc", custom_cmd],
-            stdout=log_fh, stderr=subprocess.STDOUT,
-        )
-        server_pid = proc.pid
-        _child_pids.append(server_pid)
-    else:
-        _require_cmd("hf")
-        _require_cmd("llama-server")
-        model_path = os.getenv("TRANSLATE_MODEL_PATH")
-        if not model_path:
-            model_path = subprocess.check_output(
-                ["hf", "download", tc.model.repo, tc.model.file, "--quiet"],
-                text=True,
-            ).strip()
-
-        log_fh = log_path.open("w")
-        proc = subprocess.Popen(
-            ["llama-server",
-             "-m", model_path,
-             "--host", tc.server.host,
-             "--port", str(tc.server.port),
-             "--alias", tc.model.alias,
-             "--ctx-size", str(tc.server.ctx),
-             "--n-gpu-layers", str(tc.server.gpu_layers),
-             "--log-disable"],
-            stdout=log_fh, stderr=subprocess.STDOUT,
-        )
-        server_pid = proc.pid
-        _child_pids.append(server_pid)
-
-    _info(f"翻译模型服务 PID: {server_pid}")
-    _info(f"翻译模型日志: {tc.server.log}")
-
-    for _ in range(tc.server.wait_seconds):
-        if _translate_api_ready(local_url):
-            _ok(f"翻译模型服务已就绪: {local_url}")
-            return local_url
-        if proc.poll() is not None:
-            _fail("翻译模型服务启动失败，日志如下:")
-            tail = _script_dir / tc.server.log
-            if tail.exists():
-                lines = tail.read_text(encoding="utf-8", errors="replace").splitlines()
-                for line in lines[-80:]:
-                    print(line, file=sys.stderr)
-            sys.exit(1)
-        time.sleep(1)
-
-    _fail("等待翻译模型服务超时，日志如下:")
-    if log_path.exists():
-        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-        for line in lines[-80:]:
-            print(line, file=sys.stderr)
     sys.exit(1)
 
 
-def _ensure_translate_service(cfg: Config) -> str:
-    tc = cfg.translate
-    if not tc.server.auto_start:
-        remote_url = f"http://{tc.remote.host}:{tc.remote.port}/v1"
-        local_url = f"http://{tc.server.host}:{tc.server.port}/v1"
-        if tc.remote.prefer and _translate_api_ready_with_retries(remote_url, 3, 1):
-            _ok(f"远程翻译模型服务已就绪: {remote_url}")
-            return remote_url
-        if _translate_api_ready(local_url):
-            _ok(f"翻译模型服务已就绪: {local_url}")
-            return local_url
-        return local_url
-
-    remote_result = None
-    if tc.remote.prefer:
-        remote_result = _start_remote_translate(cfg)
-        if remote_result:
-            return remote_result
-
-    if tc.remote.require:
-        _fail("已要求使用远程翻译服务，但远程不可用，停止而不回退本地。")
+def _translate(ja_srt: str, zh_srt: str, base_url: str, cfg: Config) -> None:
+    translate_script = _script_dir / "translate_srt_ja_to_zh.py"
+    if not translate_script.is_file():
+        _fail(f"找不到翻译脚本: {translate_script}")
         sys.exit(1)
 
-    return _start_local_translate_server(cfg)
+    env = os.environ.copy()
+    env["OPENAI_BASE_URL"] = base_url
+    env.setdefault("OPENAI_API_KEY", "test")
+    env.setdefault("OPENAI_MODEL", cfg.translate.model.alias)
 
-
-# ── cleanup ────────────────────────────────────────────────────────
-
-def _cleanup() -> None:
-    for pid in _child_pids:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
-    for pid in _child_pids:
-        try:
-            os.waitpid(pid, 0)
-        except OSError:
-            pass
-    _child_pids.clear()
-
-
-def _on_signal(signum: int, _frame: object) -> None:
-    global _interrupted
-    _interrupted = True
-    print()
-    _warn("收到中断信号，正在清理...")
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
-    signal.signal(signal.SIGTERM, signal.SIG_DFL)
-    _cleanup()
-    sys.exit(130)
-
-
-# ── translate env ──────────────────────────────────────────────────
-
-def _export_translate_env(cfg: Config) -> None:
+    # Export translate config as env vars
     tb = cfg.translate.batch
     td = cfg.translate.dialogue
     tg = cfg.translate.generation
     for k, v in [
-        ("TRANSLATE_FULL_TEXT_FIRST", "1" if tb.full_text_first else "0"),
         ("TRANSLATE_TARGET_TOKENS", str(tb.target_tokens)),
         ("TRANSLATE_INPUT_TOKEN_BUDGET", str(tb.input_token_budget)),
         ("TRANSLATE_CONTEXT_RESERVE_TOKENS", str(tb.context_reserve_tokens)),
@@ -530,9 +312,7 @@ def _export_translate_env(cfg: Config) -> None:
         ("TRANSLATE_MAX_OUTPUT_TOKENS", str(tb.max_output_tokens)),
         ("TRANSLATE_MIN_OUTPUT_TOKENS", str(tb.min_output_tokens)),
         ("TRANSLATE_STREAM", "1" if tb.stream else "0"),
-        ("TRANSLATE_PROMPT_OVERHEAD_TOKENS", str(tb.prompt_overhead_tokens)),
-        ("TRANSLATE_PARTIAL_RETRY_RATIO", str(tb.partial_retry_ratio)),
-        ("TRANSLATE_PARTIAL_RETRY_MIN_MISSING", str(tb.partial_retry_min_missing)),
+        ("TRANSLATE_SERVER_CTX", str(cfg.translate.server.ctx)),
         ("TRANSLATE_DIALOGUE_GAP_SECONDS", str(td.gap_seconds)),
         ("TRANSLATE_HARD_GAP_SECONDS", str(td.hard_gap_seconds)),
         ("TRANSLATE_PREV_CONTEXT_LINES", str(td.prev_context_lines)),
@@ -541,59 +321,24 @@ def _export_translate_env(cfg: Config) -> None:
         ("TRANSLATE_TOP_P", str(tg.top_p)),
         ("TRANSLATE_TOP_K", str(tg.top_k)),
         ("TRANSLATE_REPEAT_PENALTY", str(tg.repeat_penalty)),
-        ("TRANSLATE_SERVER_CTX", str(cfg.translate.server.ctx)),
     ]:
-        os.environ.setdefault(k, v)
+        env.setdefault(k, v)
+    env["NO_PROXY"] = f"localhost,127.0.0.1,{cfg.translate.remote.host}"
 
-
-def _remote_action(action: str) -> int:
-    cfg = config
-    tc = cfg.translate.remote
-    rp = cfg.remote_paths
-    remote_url = f"http://{tc.host}:{tc.port}/v1"
-
-    if action == "status":
-        if _translate_api_ready_with_retries(remote_url, 3, 1):
-            _ok(f"远程翻译模型服务可用: {remote_url}")
-            return 0
-        _fail(f"远程翻译模型服务不可用: {remote_url}")
-        return 1
-
-    if action == "start":
-        result = _start_remote_translate(cfg)
-        return 0 if result else 1
-
-    if action == "stop":
-        _info(f"停止远程翻译模型服务: {tc.user}@{tc.host}")
-        result = _ssh(
-            tc.host, tc.user,
-            f"powershell -NoProfile -ExecutionPolicy Bypass -File '{rp.translate_stop_script}'",
-            check=False,
-        )
-        if result.returncode != 0:
-            _warn("远程翻译服务停止命令执行失败。")
-            return 1
-        return 0
-
-    return 0
+    _run([_PYTHON_BIN, str(translate_script), ja_srt, zh_srt], env=env)
 
 
 # ── main ───────────────────────────────────────────────────────────
 
 def main() -> int:
-    signal.signal(signal.SIGINT, _on_signal)
-    signal.signal(signal.SIGTERM, _on_signal)
-
-    action = os.getenv("TRANSLATE_REMOTE_ACTION", "")
-    if action in ("start", "stop", "status"):
-        return _remote_action(action)
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
 
     parser = argparse.ArgumentParser(description="Subber — 多语种视频听译 -> 中文字幕")
     parser.add_argument("input", nargs="?", help="Input video/audio/srt file")
     parser.add_argument("prefix", nargs="?", help="Output prefix")
     args = parser.parse_args()
 
-    if not args.input and not action:
+    if not args.input:
         parser.print_help()
         return 1
 
@@ -621,18 +366,12 @@ def main() -> int:
         _fail("支持: 视频 mp4/mov/mkv/avi/webm/ts，音频 wav/mp3/m4a/aac/flac/ogg/opus/wma，字幕 srt。")
         return 1
 
-    if not p.exists() and not (kind == "srt"):
+    if not p.exists():
         _fail(f"输入文件不存在: {input_path}")
         return 1
 
     if do_transcribe:
         _require_cmd("ffmpeg")
-        if cfg.whisper.remote.prefer:
-            _require_cmd("ssh")
-            _require_cmd("scp")
-        if not cfg.whisper.remote.prefer or not cfg.whisper.remote.require:
-            _require_cmd("hf")
-            _require_cmd("whisper-cli")
 
     wav_path = f"{prefix}.wav"
     ja_srt = input_path if kind == "srt" else f"{prefix}.ja.srt"
@@ -641,14 +380,17 @@ def main() -> int:
     _banner()
 
     mode = "听译+翻译" if (do_transcribe and do_translate) else ("只听译" if do_transcribe else "只翻译")
-    demucs_info = f" + Demucs" if (do_transcribe and cfg.demucs.enable and cfg.whisper.remote.prefer) else ""
+    demucs_info = f" + Demucs" if (do_transcribe and cfg.demucs.enable) else ""
     _info(f"输入: {Path(input_path).name}  [{kind}, {mode}{demucs_info}]")
-    target_svc = f"{cfg.whisper.remote.host}" if cfg.whisper.remote.prefer else "本地"
-    _info(f"听译: {target_svc}:{cfg.whisper.remote.port}  |  翻译: {cfg.translate.remote.host}:{cfg.translate.remote.port}  |  模型: {cfg.whisper.model.file}")
+    _info(f"听译: {cfg.whisper.remote.host}:{cfg.whisper.remote.port}  |  "
+          f"翻译: {cfg.translate.remote.host}:{cfg.translate.remote.port}  |  "
+          f"模型: {cfg.whisper.model.file}")
 
     Path(prefix).parent.mkdir(parents=True, exist_ok=True)
 
     t_total_start = time.monotonic()
+
+    # ── transcribe ──
     if do_transcribe:
         if p.suffix.lower() == ".wav":
             wav_path = input_path
@@ -657,47 +399,41 @@ def main() -> int:
 
         _step("识别字幕")
         t0 = time.monotonic()
+
         if cfg.whisper.remote.prefer:
-            try:
+            url = _whisper_ready(cfg)
+            if url:
+                _ok(f"听译服务已就绪: {url}")
                 _run_remote_whisper(wav_path, ja_srt, cfg)
-            except SystemExit:
-                raise
-            except subprocess.CalledProcessError as e:
-                msg = e.stderr.strip() if e.stderr else str(e)
-                if len(msg) > 200:
-                    msg = msg[:200] + "..."
-                if cfg.whisper.remote.require:
-                    _fail(f"远程听译失败: {msg}")
-                    return 1
-                _warn(f"远程听译失败，回退本地: {msg}")
+            elif cfg.whisper.remote.require:
+                _fail(
+                    f"听译服务不可达: http://{cfg.whisper.remote.host}:{cfg.whisper.remote.port}\n"
+                    f"  请先在远程运行部署脚本: python3 deploy_windows.py {cfg.whisper.remote.host}"
+                )
+                return 1
+            else:
+                _warn("远程听译不可达，回退本地。")
                 _run_local_whisper(wav_path, ja_srt, cfg)
         else:
             _run_local_whisper(wav_path, ja_srt, cfg)
+
         _step_done(time.monotonic() - t0)
 
+    # ── translate ──
     if do_translate:
         if not Path(ja_srt).exists():
             _fail(f"找不到字幕文件: {ja_srt}")
             return 1
 
-        translate_script = _script_dir / "translate_srt_ja_to_zh.py"
-        if not translate_script.is_file():
-            _fail(f"找不到翻译脚本: {translate_script}")
-            return 1
-
         _step("准备翻译服务")
-        base_url = _ensure_translate_service(cfg)
-        os.environ["OPENAI_BASE_URL"] = base_url
-        os.environ.setdefault("OPENAI_API_KEY", "test")
-        os.environ.setdefault("OPENAI_MODEL", cfg.translate.model.alias)
-        _export_translate_env(cfg)
+        base_url = _ensure_translate_api(cfg)
 
         _step("翻译中文字幕")
         t0 = time.monotonic()
-        _run([_PYTHON_BIN, str(translate_script), ja_srt, zh_srt],
-             env={**os.environ, "NO_PROXY": f"localhost,127.0.0.1,{cfg.translate.remote.host}"})
+        _translate(ja_srt, zh_srt, base_url, cfg)
         _step_done(time.monotonic() - t0)
 
+    # ── done ──
     total_elapsed = time.monotonic() - t_total_start
     print()
     _ok(f"完成 · 总耗时 {_format_duration(total_elapsed)}")
@@ -708,7 +444,6 @@ def main() -> int:
     if do_translate and Path(zh_srt).exists():
         print(f"  翻译:  {Path(zh_srt).name}")
 
-    _cleanup()
     return 0
 
 
