@@ -133,6 +133,8 @@ def run_process(job_id: str, args: list[str], progress_stage: str | None = None)
 
     assert process.stdout is not None
     last_progress_time = time.time()
+    prev_percent = -1
+    model_index = 0
     for raw_line in process.stdout:
         line = raw_line.rstrip()
         now = time.time()
@@ -150,7 +152,14 @@ def run_process(job_id: str, args: list[str], progress_stage: str | None = None)
                 percent = parse_tqdm_percent(line)
                 if percent is not None:
                     last_progress_time = now
-                    set_job_progress(job_id, progress_stage, percent)
+                    # Detect model switch: percent dropped > 30 points → new model started
+                    if prev_percent > 70 and percent < 30:
+                        model_index += 1
+                    prev_percent = percent
+                    if model_index > 0 and progress_stage == "separating":
+                        set_job_progress(job_id, f"separating_{model_index}", percent)
+                    else:
+                        set_job_progress(job_id, progress_stage, percent)
             append_job_log(job_id, line)
 
     code = process.wait()

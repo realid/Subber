@@ -56,9 +56,15 @@ def make_upload_progress(console: Console) -> Progress:
 
 
 def stage_description(stage: str) -> str:
+    if stage.startswith("separating_"):
+        try:
+            n = int(stage.split("_")[1]) + 1
+            return f"人声分离 (模型 {n}/4)"
+        except ValueError:
+            return "人声分离"
     return {
         "queued": "排队中",
-        "separating": "Demucs 人声分离",
+        "separating": "人声分离 (模型 1/4)",
         "normalizing": "人声转 16k mono",
         "loading": "加载模型",
         "vad": "VAD 检测",
@@ -189,8 +195,8 @@ def main() -> int:
                         raise RuntimeError(
                             f"远程听译服务连续 {format_duration(outage)} 无法连接: {exc}"
                         ) from exc
-                    if now - last_upload_warning >= heartbeat_seconds:
-                        print("上传音频: 远程服务暂时无法连接，继续重试", flush=True)
+                    if outage >= 30 and now - last_upload_warning >= heartbeat_seconds:
+                        print("上传音频: 等待服务响应，继续重试", flush=True)
                         last_upload_warning = now
                     time.sleep(1)
         finally:
@@ -225,14 +231,16 @@ def main() -> int:
                         raise RuntimeError(
                             f"远程听译服务连续 {format_duration(outage)} 无响应: {exc}"
                         ) from exc
-                    if progress is not None:
-                        if task_id is None:
-                            task_id = progress.add_task("远程听译: 等待服务响应 • 运行中", total=None)
-                        progress.update(task_id, description="远程听译: 等待服务响应 • 运行中", total=None)
-                    elif now - last_status_warning >= heartbeat_seconds:
-                        elapsed = format_duration(now - run_started)
-                        print(f"远程听译: 服务暂时无响应 • 已运行 {elapsed} • 继续重试", flush=True)
-                        last_status_warning = now
+                    # Only warn if outage > 30s — brief hiccups during Demucs are normal
+                    if outage >= 30:
+                        if progress is not None:
+                            if task_id is None:
+                                task_id = progress.add_task("等待服务响应", total=None)
+                            progress.update(task_id, description="等待服务响应", total=None)
+                        elif now - last_status_warning >= heartbeat_seconds:
+                            elapsed = format_duration(now - run_started)
+                            print(f"等待服务响应 • 已运行 {elapsed}", flush=True)
+                            last_status_warning = now
                     time.sleep(1)
                     continue
                 state = state_response.json()
