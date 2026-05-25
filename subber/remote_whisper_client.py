@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import signal
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -24,6 +26,95 @@ try:
 except ImportError:
     Console = None
     Progress = None
+
+
+class RemoteJobError(RuntimeError):
+    pass
+
+
+class SseDisconnected(RuntimeError):
+    def __init__(self, message: str, had_state: bool) -> None:
+        super().__init__(message)
+        self.had_state = had_state
+
+
+def ui_width(default: int = 110) -> int:
+    max_width = default
+    raw = os.getenv("SUBBER_UI_MAX_WIDTH")
+    if raw:
+        try:
+            max_width = max(40, int(raw))
+        except ValueError:
+            max_width = default
+    columns = shutil.get_terminal_size((max_width, 24)).columns
+    return max(40, min(columns, max_width))
+
+
+def stage_description(stage: str) -> str:
+    if stage.startswith("separating_"):
+        try:
+            n = int(stage.split("_")[1]) + 1
+            return f"人声分离 (模型 {n}/4)"
+        except ValueError:
+            return "人声分离"
+    return {
+        "queued": "",
+        "separating": "人声分离 (模型 1/4)",
+        "normalizing": "人声转 16k mono",
+        "loading": "加载模型",
+        "vad": "VAD 检测",
+        "transcribing": "听译",
+        "completed": "完成",
+    }.get(stage, "处理中")
+
+
+def format_duration(seconds: float) -> str:
+    total = max(0, int(seconds))
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def is_retryable_http_error(exc: Exception) -> bool:
+    if isinstance(exc, httpx.RequestError):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in {502, 503, 504}
+    return False
+
+
+def retry_limit_reached(outage: float, limit: float) -> bool:
+    return limit > 0 and outage >= limit
+
+
+def srt_has_captions(data: bytes) -> bool:
+    if not data:
+        return False
+    text = data.decode("utf-8-sig", errors="replace")
+    return "-->" in text
+
+
+def demucs_model_total(model: str) -> int:
+    return 4 if model.strip().lower() == "htdemucs_ft" else 1
+
+
+def demucs_stage_index(stage: str) -> int | None:
+    if stage == "separating":
+        return 0
+    if not stage.startswith("separating_"):
+        return None
+    try:
+        return max(0, int(stage.split("_", 1)[1]))
+    except ValueError:
+        return 0
+
+
+def terminal_bar(percent: int, width: int) -> str:
+    pct = max(0, min(100, percent))
+    filled = round(width * pct / 100)
+    return "━" * filled + "╺" + "━" * max(0, width - filled - 1) if pct < 100 else "━" * width
 
 
 def make_progress(console: Console) -> Progress:
@@ -55,39 +146,89 @@ def make_upload_progress(console: Console) -> Progress:
     )
 
 
-def stage_description(stage: str) -> str:
-    if stage.startswith("separating_"):
-        try:
-            n = int(stage.split("_")[1]) + 1
-            return f"人声分离 (模型 {n}/4)"
-        except ValueError:
-            return "人声分离"
-    return {
-        "queued": "排队中",
-        "separating": "人声分离 (模型 1/4)",
-        "normalizing": "人声转 16k mono",
-        "loading": "加载模型",
-        "vad": "VAD 检测",
-        "transcribing": "听译",
-        "completed": "完成",
-    }.get(stage, "处理中")
+def default_audio_output(output_srt: Path) -> Path:
+    name = output_srt.name
+    if name.endswith(".ja.srt"):
+        return output_srt.with_name(f"{name[:-7]}.vocals.wav")
+    return output_srt.with_suffix(".vocals.wav")
 
 
-def format_duration(seconds: float) -> str:
-    total = max(0, int(seconds))
-    hours, remainder = divmod(total, 3600)
-    minutes, secs = divmod(remainder, 60)
-    if hours:
-        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
-    return f"{minutes:02d}:{secs:02d}"
+def format_bytes(value: float) -> str:
+    units = ["B", "KB", "MB", "GB", "TB"]
+    size = float(value)
+    for unit in units:
+        if size < 1024 or unit == units[-1]:
+            return f"{size:.1f}{unit}" if unit != "B" else f"{int(size)}B"
+        size /= 1024
+    return f"{size:.1f}TB"
 
 
-def is_retryable_http_error(exc: Exception) -> bool:
-    if isinstance(exc, httpx.RequestError):
-        return True
-    if isinstance(exc, httpx.HTTPStatusError):
-        return exc.response.status_code in {502, 503, 504}
-    return False
+class TerminalProgress:
+    def __init__(self, label: str, *, total: int | None = None, bytes_mode: bool = False) -> None:
+        self.label = label
+        self.total = total
+        self.bytes_mode = bytes_mode
+        self.completed = 0
+        self.started = time.monotonic()
+        self.last_bucket: int | None = None
+        self.rendered = False
+
+    def update(
+        self,
+        completed: int | None = None,
+        *,
+        total: int | None = None,
+        label: str | None = None,
+        done: bool = False,
+        force: bool = False,
+    ) -> None:
+        if completed is not None:
+            self.completed = max(0, completed)
+        if total is not None:
+            self.total = total
+        if label is not None:
+            self.label = label
+        elapsed = time.monotonic() - self.started
+        line = self._line(elapsed, done=done)
+        bucket = self._bucket(done)
+        if sys.stderr.isatty():
+            sys.stderr.write("\r" + line + "\033[K")
+            if done:
+                sys.stderr.write("\n")
+            sys.stderr.flush()
+            self.rendered = True
+            return
+        if force or done or bucket != self.last_bucket:
+            print(line, flush=True)
+            self.last_bucket = bucket
+
+    def finish(self, *, done: bool = True) -> None:
+        if not self.rendered and self.completed == 0 and self.total is None:
+            return
+        if done and self.total is not None:
+            self.completed = self.total
+        self.update(done=done, force=True)
+
+    def _bucket(self, done: bool) -> int:
+        if done:
+            return 100
+        if not self.total:
+            return int(time.monotonic() - self.started) // 10
+        return int(max(0, min(100, self.completed * 100 / self.total))) // 10
+
+    def _line(self, elapsed: float, *, done: bool) -> str:
+        elapsed_text = format_duration(elapsed)
+        suffix = " done" if done else ""
+        if self.total:
+            pct = int(max(0, min(100, self.completed * 100 / self.total)))
+            bar_width = max(10, min(24, ui_width() - len(self.label) - 34))
+            if self.bytes_mode:
+                rate = self.completed / max(0.001, elapsed)
+                detail = f"{format_bytes(self.completed)}/{format_bytes(self.total)} {format_bytes(rate)}/s"
+            else:
+                detail = f"{self.completed}/{self.total}"
+            return f"{self.label:<12} {terminal_bar(pct, bar_width)} {pct:>3}%  {detail}  {elapsed_text}{suffix}"
+        return f"{self.label:<12} running  {elapsed_text}{suffix}"
 
 
 def main() -> int:
@@ -103,11 +244,19 @@ def main() -> int:
     parser.add_argument("--vad-speech-pad-ms", default=os.getenv("VAD_SPEECH_PAD_MS", "600"))
     parser.add_argument("--duplicate-window-ms", default=os.getenv("DUPLICATE_WINDOW_MS", "1500"))
     parser.add_argument("--max-subtitle-seconds", default=os.getenv("MAX_SUBTITLE_SECONDS", "7"))
+    parser.add_argument("--segment-enable", default=os.getenv("WHISPER_SEGMENT_ENABLE", "0"))
+    parser.add_argument("--segment-seconds", default=os.getenv("WHISPER_SEGMENT_SECONDS", "1800"))
+    parser.add_argument("--segment-search-window-seconds", default=os.getenv("WHISPER_SEGMENT_SEARCH_WINDOW_SECONDS", "60"))
+    parser.add_argument("--segment-min-silence-ms", default=os.getenv("WHISPER_SEGMENT_MIN_SILENCE_MS", "700"))
+    parser.add_argument("--segment-silence-threshold-db", default=os.getenv("WHISPER_SEGMENT_SILENCE_THRESHOLD_DB", "-40"))
+    parser.add_argument("--segment-overlap-seconds", default=os.getenv("WHISPER_SEGMENT_OVERLAP_SECONDS", "20"))
     parser.add_argument("--whisper-extra-args", default=os.getenv("WHISPER_EXTRA_ARGS", "-bo 8 -bs 8 -sow -ml 42 -sns"))
     parser.add_argument("--demucs-enable", default=os.getenv("DEMUCS_ENABLE", "1"))
     parser.add_argument("--demucs-model", default=os.getenv("DEMUCS_MODEL", "htdemucs_ft"))
     parser.add_argument("--demucs-shifts", default=os.getenv("DEMUCS_SHIFTS", "1"))
     parser.add_argument("--demucs-overlap", default=os.getenv("DEMUCS_OVERLAP", "0.25"))
+    parser.add_argument("--download-audio", default=os.getenv("WHISPER_DOWNLOAD_AUDIO", "auto"))
+    parser.add_argument("--audio-output", type=Path)
     args = parser.parse_args()
 
     params = {
@@ -119,6 +268,12 @@ def main() -> int:
         "vad_speech_pad_ms": args.vad_speech_pad_ms,
         "duplicate_window_ms": args.duplicate_window_ms,
         "max_subtitle_seconds": args.max_subtitle_seconds,
+        "segment_enable": args.segment_enable,
+        "segment_seconds": args.segment_seconds,
+        "segment_search_window_seconds": args.segment_search_window_seconds,
+        "segment_min_silence_ms": args.segment_min_silence_ms,
+        "segment_silence_threshold_db": args.segment_silence_threshold_db,
+        "segment_overlap_seconds": args.segment_overlap_seconds,
         "whisper_extra_args": args.whisper_extra_args,
         "demucs_enable": args.demucs_enable,
         "demucs_model": args.demucs_model,
@@ -126,19 +281,35 @@ def main() -> int:
         "demucs_overlap": args.demucs_overlap,
     }
     url = args.base_url.rstrip("/")
-    client = httpx.Client(trust_env=False, timeout=httpx.Timeout(30, read=120))
+    client = httpx.Client(trust_env=False, timeout=httpx.Timeout(30, read=None, write=120, pool=30))
     job_id = ""
     last_plain_progress: tuple[str, int | None] | None = None
     last_plain_heartbeat = 0.0
     heartbeat_seconds = float(os.getenv("REMOTE_HEARTBEAT_SECONDS", "10"))
-    status_retry_seconds = float(os.getenv("REMOTE_STATUS_RETRY_SECONDS", "120"))
+    connect_retry_seconds = float(os.getenv("REMOTE_CONNECT_RETRY_SECONDS", "120"))
+    status_retry_seconds = float(os.getenv("REMOTE_STATUS_RETRY_SECONDS", "0"))
+    poll_seconds = float(os.getenv("REMOTE_POLL_SECONDS", "5"))
+    sse_retry_seconds = float(os.getenv("REMOTE_SSE_RETRY_SECONDS", "60"))
+    sse_reconnect_seconds = [
+        float(value)
+        for value in os.getenv("REMOTE_SSE_RECONNECT_SECONDS", "1,2,5,10").split(",")
+        if value.strip()
+    ]
+    if not sse_reconnect_seconds:
+        sse_reconnect_seconds = [1.0, 2.0, 5.0, 10.0]
     use_rich = (
         Console is not None
         and Progress is not None
         and sys.stderr.isatty()
         and os.getenv("NO_PROGRESS", "0") != "1"
     )
-    console = Console(stderr=True) if use_rich else None
+    console = Console(stderr=True, width=ui_width()) if use_rich else None
+    download_audio = str(args.download_audio).strip().lower()
+    should_download_audio = (
+        download_audio in {"1", "true", "yes", "on"}
+        or (download_audio == "auto" and args.demucs_enable != "0")
+    )
+    audio_output = args.audio_output or default_audio_output(args.output_srt)
 
     def stop_handler(_signum: int, _frame: object) -> None:
         raise KeyboardInterrupt
@@ -154,20 +325,24 @@ def main() -> int:
             pass
 
     try:
-        print(f"上传音频到远程听译服务: {url}", flush=True)
+        total_bytes = args.input_wav.stat().st_size
         upload_progress = make_upload_progress(console) if console is not None else None
         upload_task = None
-        total_bytes = args.input_wav.stat().st_size
+        terminal_upload = None if upload_progress is not None else TerminalProgress("上传 WAV", total=total_bytes, bytes_mode=True)
 
         def upload_body():
+            uploaded = 0
             with args.input_wav.open("rb") as source:
                 while True:
                     data = source.read(1024 * 1024)
                     if not data:
                         break
                     yield data
+                    uploaded += len(data)
                     if upload_progress is not None and upload_task is not None:
-                        upload_progress.advance(upload_task, len(data))
+                        upload_progress.update(upload_task, completed=uploaded)
+                    elif terminal_upload is not None:
+                        terminal_upload.update(uploaded)
 
         if upload_progress is not None:
             upload_progress.start()
@@ -178,6 +353,8 @@ def main() -> int:
             while True:
                 if upload_progress is not None and upload_task is not None:
                     upload_progress.update(upload_task, completed=0)
+                elif terminal_upload is not None:
+                    terminal_upload.completed = 0
                 try:
                     response = client.post(
                         f"{url}/jobs",
@@ -191,7 +368,7 @@ def main() -> int:
                     if first_upload_failure is None:
                         first_upload_failure = now
                     outage = now - first_upload_failure
-                    if outage >= status_retry_seconds:
+                    if retry_limit_reached(outage, connect_retry_seconds):
                         raise RuntimeError(
                             f"远程听译服务连续 {format_duration(outage)} 无法连接: {exc}"
                         ) from exc
@@ -202,19 +379,135 @@ def main() -> int:
         finally:
             if upload_progress is not None:
                 upload_progress.stop()
+            elif terminal_upload is not None:
+                terminal_upload.finish(done=True)
         response.raise_for_status()
         job_id = response.json()["id"]
-        print(f"远程任务: {job_id}", flush=True)
 
         progress = make_progress(console) if console is not None else None
         task_id = None
         run_started = time.monotonic()
         first_status_failure: float | None = None
         last_status_warning = 0.0
+        demucs_total = demucs_model_total(args.demucs_model) if args.demucs_enable != "0" else 0
+        demucs_header_printed = False
+        demucs_current_index: int | None = None
+        demucs_current_started = 0.0
+        demucs_current_percent = 0
+        demucs_last_plain_bucket: tuple[int, int] | None = None
+        stage_progress: TerminalProgress | None = None
+        stage_progress_key = ""
+        progress_started = False
 
-        if progress is not None:
-            progress.start()
-        try:
+        def start_rich_progress() -> None:
+            nonlocal progress_started
+            if progress is not None and not progress_started:
+                progress.start()
+                progress_started = True
+
+        def stop_rich_progress() -> None:
+            nonlocal progress_started
+            if progress is not None and progress_started:
+                progress.stop()
+                progress_started = False
+
+        def finish_stage_progress(done: bool = True) -> None:
+            nonlocal stage_progress, stage_progress_key
+            if stage_progress is not None:
+                stage_progress.finish(done=done)
+                stage_progress = None
+                stage_progress_key = ""
+
+        def finish_demucs_line(done: bool = True) -> None:
+            nonlocal demucs_current_index
+            if demucs_current_index is None:
+                return
+            elapsed = format_duration(time.monotonic() - demucs_current_started)
+            pct = 100 if done else demucs_current_percent
+            line = demucs_line(demucs_current_index, pct, elapsed, done=done)
+            if sys.stderr.isatty():
+                sys.stderr.write("\r" + line + "\033[K\n")
+                sys.stderr.flush()
+            else:
+                print(line, flush=True)
+            demucs_current_index = None
+
+        def demucs_line(index: int, percent: int, elapsed: str, *, done: bool = False) -> str:
+            total = max(1, demucs_total)
+            label = f"模型 {index + 1}/{total}"
+            suffix = " done" if done else ""
+            bar_width = max(10, min(24, ui_width() - len(label) - len(elapsed) - 18))
+            return f"{label:<9} {terminal_bar(percent, bar_width)} {percent:>3}%  {elapsed}{suffix}"
+
+        def show_demucs(stage: str, percent: int | None) -> None:
+            nonlocal demucs_header_printed, demucs_current_index, demucs_current_started, demucs_current_percent, demucs_last_plain_bucket
+            index = demucs_stage_index(stage)
+            if index is None:
+                return
+            index = min(index, max(0, demucs_total - 1))
+            pct = max(0, min(100, int(percent or 0)))
+            stop_rich_progress()
+            if not demucs_header_printed:
+                print(f"人声分离 {args.demucs_model}", file=sys.stderr, flush=True)
+                demucs_header_printed = True
+            if demucs_current_index is not None and demucs_current_index != index:
+                finish_demucs_line(done=True)
+            if demucs_current_index is None:
+                demucs_current_index = index
+                demucs_current_started = time.monotonic()
+                demucs_last_plain_bucket = None
+                print(f"模型 {index + 1}/{max(1, demucs_total)} 开始", file=sys.stderr, flush=True)
+            demucs_current_percent = pct
+            elapsed = format_duration(time.monotonic() - demucs_current_started)
+            line = demucs_line(index, pct, elapsed)
+            if sys.stderr.isatty():
+                sys.stderr.write("\r" + line + "\033[K")
+                sys.stderr.flush()
+            else:
+                bucket = (index, pct // 10)
+                if demucs_last_plain_bucket != bucket or pct >= 100:
+                    print(line, flush=True)
+                    demucs_last_plain_bucket = bucket
+
+        def show_state(state: dict[str, object]) -> str:
+            nonlocal task_id, last_plain_progress, last_plain_heartbeat, stage_progress, stage_progress_key
+            status = str(state["state"])
+            stage = str(state.get("stage") or status)
+            raw_percent = state.get("percent")
+            percent = int(raw_percent) if raw_percent is not None else None
+            demucs_index = demucs_stage_index(stage)
+            if stage in {"queued"}:
+                return status
+            if demucs_index is not None:
+                finish_stage_progress(done=True)
+                show_demucs(stage, percent)
+                return status
+            finish_demucs_line(done=True)
+            description = stage_description(stage)
+            if progress is not None:
+                start_rich_progress()
+                if task_id is None:
+                    task_id = progress.add_task(description, total=None)
+                if percent is None:
+                    progress.update(task_id, description=f"{description} • 运行中", total=None)
+                else:
+                    progress.update(task_id, completed=percent, total=100, description=description)
+            else:
+                if stage_progress is None or stage_progress_key != stage:
+                    finish_stage_progress(done=True)
+                    stage_progress_key = stage
+                    stage_progress = TerminalProgress(description, total=100 if percent is not None else None)
+                if percent is None:
+                    stage_progress.update(label=description)
+                else:
+                    stage_progress.update(percent, total=100, label=description)
+            if status == "completed":
+                if progress is None:
+                    finish_stage_progress(done=True)
+            return status
+
+        def poll_status() -> None:
+            nonlocal first_status_failure, last_status_warning, task_id
             while True:
                 try:
                     state_response = client.get(f"{url}/jobs/{job_id}")
@@ -227,62 +520,107 @@ def main() -> int:
                     if first_status_failure is None:
                         first_status_failure = now
                     outage = now - first_status_failure
-                    if outage >= status_retry_seconds:
+                    if retry_limit_reached(outage, status_retry_seconds):
                         raise RuntimeError(
                             f"远程听译服务连续 {format_duration(outage)} 无响应: {exc}"
                         ) from exc
-                    # Only warn if outage > 30s — brief hiccups during Demucs are normal
                     if outage >= 30:
-                        if progress is not None:
-                            if task_id is None:
-                                task_id = progress.add_task("等待服务响应", total=None)
-                            progress.update(task_id, description="等待服务响应", total=None)
-                        elif now - last_status_warning >= heartbeat_seconds:
+                        finish_demucs_line(done=False)
+                        finish_stage_progress(done=False)
+                        if now - last_status_warning >= heartbeat_seconds:
                             elapsed = format_duration(now - run_started)
                             print(f"等待服务响应 • 已运行 {elapsed}", flush=True)
                             last_status_warning = now
                     time.sleep(1)
                     continue
                 state = state_response.json()
-                status = state["state"]
-                stage = str(state.get("stage") or status)
-                raw_percent = state.get("percent")
-                percent = int(raw_percent) if raw_percent is not None else None
-                description = stage_description(stage)
-                if progress is not None:
-                    if task_id is None:
-                        task_id = progress.add_task(description, total=None)
-                    if percent is None:
-                        progress.update(task_id, description=f"{description} • 运行中", total=None)
-                    else:
-                        progress.update(task_id, completed=percent, total=100, description=description)
-                else:
-                    now = time.monotonic()
-                    progress_changed = last_plain_progress != (stage, percent)
-                    heartbeat_due = (
-                        heartbeat_seconds > 0
-                        and now - last_plain_heartbeat >= heartbeat_seconds
-                    )
-                    if progress_changed or heartbeat_due:
-                        suffix = f" {percent}%" if percent is not None else ""
-                        if progress_changed:
-                            print(f"{description}{suffix}", flush=True)
-                        else:
-                            elapsed = format_duration(now - run_started)
-                            print(f"{description}{suffix} • 已运行 {elapsed} • 仍在运行", flush=True)
-                        last_plain_progress = (stage, percent)
-                        last_plain_heartbeat = now
+                status = show_state(state)
                 if status == "completed":
-                    break
+                    return
                 if status in {"failed", "cancelled"}:
                     logs = "\n".join(state.get("logs") or [])
-                    raise RuntimeError(state.get("error") or logs or status)
-                time.sleep(0.5)
-        finally:
-            if progress is not None:
-                progress.stop()
+                    raise RemoteJobError(str(state.get("error") or logs or status))
+                time.sleep(poll_seconds)
 
-        print("远程结果: 下载日文字幕", flush=True)
+        def stream_status_once() -> None:
+            had_state = False
+            try:
+                with client.stream("GET", f"{url}/jobs/{job_id}/events") as response:
+                    response.raise_for_status()
+                    if "text/event-stream" not in response.headers.get("content-type", ""):
+                        raise RuntimeError("远程服务不支持 SSE 进度流")
+                    data_lines: list[str] = []
+                    for line in response.iter_lines():
+                        if line.startswith(":"):
+                            continue
+                        if line.startswith("data:"):
+                            data_lines.append(line[5:].lstrip())
+                            continue
+                        if line:
+                            continue
+                        if not data_lines:
+                            continue
+                        state = json.loads("\n".join(data_lines))
+                        data_lines.clear()
+                        had_state = True
+                        status = show_state(state)
+                        if status == "completed":
+                            return
+                        if status in {"failed", "cancelled"}:
+                            logs = "\n".join(state.get("logs") or [])
+                            raise RemoteJobError(str(state.get("error") or logs or status))
+            except RemoteJobError:
+                raise
+            except Exception as exc:
+                raise SseDisconnected(str(exc) or type(exc).__name__, had_state) from exc
+            raise SseDisconnected("SSE 进度流已断开", had_state)
+
+        def stream_status() -> None:
+            first_failure: float | None = None
+            attempts = 0
+            while True:
+                try:
+                    stream_status_once()
+                    return
+                except RemoteJobError:
+                    raise
+                except SseDisconnected as exc:
+                    now = time.monotonic()
+                    if exc.had_state:
+                        first_failure = None
+                        attempts = 0
+                    if first_failure is None:
+                        first_failure = now
+                    outage = now - first_failure
+                    if retry_limit_reached(outage, sse_retry_seconds):
+                        raise RuntimeError(
+                            f"SSE 进度流连续 {format_duration(outage)} 无法恢复: {exc}"
+                        ) from exc
+                    delay = sse_reconnect_seconds[min(attempts, len(sse_reconnect_seconds) - 1)]
+                    attempts += 1
+                    finish_demucs_line(done=False)
+                    finish_stage_progress(done=False)
+                    elapsed = format_duration(time.monotonic() - run_started)
+                    print(
+                        f"进度流断开，{delay:.0f}s 后重连 • 已运行 {elapsed}",
+                        flush=True,
+                    )
+                    time.sleep(delay)
+
+        try:
+            try:
+                stream_status()
+            except RemoteJobError:
+                raise
+            except (httpx.RequestError, httpx.HTTPStatusError, RuntimeError) as exc:
+                if str(exc).strip():
+                    print(f"SSE 进度流不可用，回退 {poll_seconds:.0f}s 轮询: {exc}", flush=True)
+                poll_status()
+        finally:
+            finish_demucs_line(done=True)
+            finish_stage_progress(done=True)
+            stop_rich_progress()
+
         first_result_failure: float | None = None
         last_result_warning = 0.0
         while True:
@@ -297,7 +635,7 @@ def main() -> int:
                 if first_result_failure is None:
                     first_result_failure = now
                 outage = now - first_result_failure
-                if outage >= status_retry_seconds:
+                if retry_limit_reached(outage, status_retry_seconds):
                     raise RuntimeError(
                         f"远程结果连续 {format_duration(outage)} 无响应: {exc}"
                     ) from exc
@@ -306,7 +644,59 @@ def main() -> int:
                     print(f"远程结果: 下载暂时无响应 • 已运行 {elapsed} • 继续重试", flush=True)
                     last_result_warning = now
                 time.sleep(1)
-        args.output_srt.write_bytes(result.content)
+        if not srt_has_captions(result.content):
+            raise RuntimeError("远程返回空字幕或无有效时间轴，听译失败")
+        tmp_output = args.output_srt.with_name(f"{args.output_srt.name}.tmp")
+        tmp_output.write_bytes(result.content)
+        tmp_output.replace(args.output_srt)
+        if should_download_audio:
+            audio_tmp = audio_output.with_name(f"{audio_output.name}.tmp")
+            audio_progress = None
+            audio_task = None
+            terminal_audio: TerminalProgress | None = None
+            try:
+                with client.stream("GET", f"{url}/jobs/{job_id}/audio") as audio_response:
+                    if audio_response.status_code == 404:
+                        print("警告: 远端没有可下载的人声音频，已跳过。", flush=True)
+                        raise FileNotFoundError("remote separated audio not found")
+                    audio_response.raise_for_status()
+                    total = int(audio_response.headers.get("Content-Length") or "0")
+                    if console is not None:
+                        audio_progress = make_upload_progress(console)
+                        audio_progress.start()
+                        audio_task = audio_progress.add_task("下载人声 WAV", total=total or None)
+                    else:
+                        terminal_audio = TerminalProgress(
+                            "下载人声 WAV",
+                            total=total or None,
+                            bytes_mode=True,
+                        )
+                    downloaded = 0
+                    with audio_tmp.open("wb") as target:
+                        for chunk in audio_response.iter_bytes(1024 * 1024):
+                            if not chunk:
+                                continue
+                            target.write(chunk)
+                            downloaded += len(chunk)
+                            if audio_progress is not None and audio_task is not None:
+                                audio_progress.update(audio_task, completed=downloaded)
+                            elif terminal_audio is not None:
+                                terminal_audio.update(downloaded)
+                if audio_progress is not None:
+                    audio_progress.stop()
+                elif terminal_audio is not None:
+                    terminal_audio.finish(done=True)
+                audio_tmp.replace(audio_output)
+                print(f"人声音频: {audio_output}", flush=True)
+            except FileNotFoundError:
+                audio_tmp.unlink(missing_ok=True)
+            except Exception:
+                if audio_progress is not None:
+                    audio_progress.stop()
+                elif terminal_audio is not None:
+                    terminal_audio.finish(done=False)
+                audio_tmp.unlink(missing_ok=True)
+                raise
         client.delete(f"{url}/jobs/{job_id}").raise_for_status()
         job_id = ""
         print(f"远程听译完成: {args.output_srt}", flush=True)
@@ -317,8 +707,6 @@ def main() -> int:
         print("\n已取消", file=sys.stderr)
         return 130
     except Exception as exc:
-        if job_id:
-            delete_job()
         msg = str(exc).strip()
         if not msg:
             msg = type(exc).__name__

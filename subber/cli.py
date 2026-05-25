@@ -24,11 +24,12 @@ except ImportError:
     Rule = None
     ROUNDED = None
 
-from .config import Config, config, load_config
+from .config import Config, config, load_config, resolve_whisper_quality
+from .ui import ui_width
 
 # ── helpers ────────────────────────────────────────────────────────
 
-_console = Console() if Console is not None and sys.stderr.isatty() else None
+_console = Console(width=ui_width()) if Console is not None and sys.stderr.isatty() else None
 _script_dir = Path(__file__).resolve().parent.parent
 _step_index = 0
 
@@ -117,6 +118,38 @@ def _format_duration(seconds: float) -> str:
     return f"{s}秒"
 
 
+def _apply_demucs_mode(cfg: Config, mode: str | None) -> None:
+    selected = (mode or cfg.demucs.mode).strip().lower()
+    if selected not in {"off", "fast", "best", "custom"}:
+        _fail(f"不支持的 Demucs 模式: {selected}")
+        sys.exit(1)
+    cfg.demucs.mode = selected
+    cfg.demucs.enable = selected != "off"
+    if selected in {"fast", "best"}:
+        preset = cfg.demucs.presets[selected]
+        cfg.demucs.model = preset.model
+        cfg.demucs.shifts = preset.shifts
+        cfg.demucs.overlap = preset.overlap
+
+
+def _demucs_label(cfg: Config) -> str:
+    if not cfg.demucs.enable:
+        return "off"
+    return f"{cfg.demucs.mode} ({cfg.demucs.model}, shifts={cfg.demucs.shifts}, overlap={cfg.demucs.overlap})"
+
+
+def _vad_label(cfg: Config) -> str:
+    q = cfg.whisper.quality
+    profile = q.profile
+    resolved = q.resolved_profile
+    profile_text = f"{profile} -> {resolved}" if profile == "auto" else resolved
+    return (
+        f"profile {profile_text}, threshold={q.threshold}, "
+        f"min_silence={q.min_silence_ms}ms, pad={q.speech_pad_ms}ms, "
+        f"dedupe={q.duplicate_window_ms}ms, max_subtitle={q.max_subtitle_seconds}s"
+    )
+
+
 def _check_cmd(cmd: str) -> bool:
     return shutil.which(cmd) is not None
 
@@ -138,7 +171,14 @@ def _find_python() -> str:
     sys.exit(1)
 
 
-_PYTHON_BIN = _find_python()
+_PYTHON_BIN: str | None = None
+
+
+def _python_bin() -> str:
+    global _PYTHON_BIN
+    if _PYTHON_BIN is None:
+        _PYTHON_BIN = _find_python()
+    return _PYTHON_BIN
 
 
 def _run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess:
@@ -151,7 +191,7 @@ def _run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess:
         if len(msg) > 300:
             msg = msg[:300] + "..."
         _fail(msg)
-        raise
+        sys.exit(e.returncode)
 
 
 def _http_get(url: str) -> httpx.Response:
@@ -177,6 +217,27 @@ def _detect_input(path: str) -> str | None:
     if ext == "srt":
         return "srt"
     return None
+
+
+def _is_vocals_wav(path: Path) -> bool:
+    return path.name.lower().endswith(".vocals.wav")
+
+
+def _default_prefix(path: Path) -> str:
+    name = path.name
+    lower = name.lower()
+    if lower.endswith(".ja.srt"):
+        return str(path.with_suffix("").with_suffix(""))
+    if lower.endswith(".vocals.wav"):
+        return str(path.with_name(name[:-len(".vocals.wav")]))
+    return str(path.with_suffix(""))
+
+
+def _srt_has_captions(path: Path) -> bool:
+    if not path.exists() or path.stat().st_size == 0:
+        return False
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    return "-->" in text
 
 
 # ── audio extraction ───────────────────────────────────────────────
@@ -214,13 +275,22 @@ def _extract_audio(input_path: str, wav_path: str, cfg: Config) -> None:
 def _whisper_ready(cfg: Config) -> str | None:
     """Check if remote Whisper service is reachable. Returns API URL or None."""
     url = f"http://{cfg.whisper.remote.host}:{cfg.whisper.remote.port}"
-    try:
-        resp = _http_get(f"{url}/health")
-        if resp.status_code == 200:
-            return url
-    except Exception:
-        pass
-    return None
+    wait_seconds = float(os.getenv("WHISPER_HEALTH_WAIT_SECONDS", "30"))
+    deadline = time.monotonic() + wait_seconds
+    warned = False
+    while True:
+        try:
+            resp = _http_get(f"{url}/health")
+            if resp.status_code == 200:
+                return url
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            return None
+        if not warned:
+            _warn(f"听译服务暂时无响应，继续直连重试: {url}")
+            warned = True
+        time.sleep(2)
 
 
 def _translate_ready(cfg: Config) -> str | None:
@@ -237,12 +307,18 @@ def _translate_ready(cfg: Config) -> str | None:
 
 # ── whisper ────────────────────────────────────────────────────────
 
-def _run_remote_whisper(wav_path: str, ja_srt_path: str, cfg: Config) -> None:
+def _run_remote_whisper(wav_path: str, ja_srt_path: str, cfg: Config, api_url: str) -> None:
     client_script = _script_dir / "subber" / "remote_whisper_client.py"
     wq = cfg.whisper.quality
+    sg = cfg.whisper.segmentation
     dc = cfg.demucs
+    ja_srt = Path(ja_srt_path)
+    if ja_srt.name.endswith(".ja.srt"):
+        audio_output = ja_srt.with_name(f"{ja_srt.name[:-7]}.vocals.wav")
+    else:
+        audio_output = ja_srt.with_suffix(".vocals.wav")
     args: list[str] = [
-        _PYTHON_BIN, str(client_script), f"http://{cfg.whisper.remote.host}:{cfg.whisper.remote.port}",
+        _python_bin(), str(client_script), api_url,
         wav_path, ja_srt_path,
         "--model", cfg.whisper.model.file,
         "--vad-model", cfg.whisper.vad.file,
@@ -252,10 +328,18 @@ def _run_remote_whisper(wav_path: str, ja_srt_path: str, cfg: Config) -> None:
         "--vad-speech-pad-ms", str(wq.speech_pad_ms),
         "--duplicate-window-ms", str(wq.duplicate_window_ms),
         "--max-subtitle-seconds", str(wq.max_subtitle_seconds),
+        "--segment-enable", "1" if sg.enable else "0",
+        "--segment-seconds", str(sg.segment_seconds),
+        "--segment-search-window-seconds", str(sg.search_window_seconds),
+        "--segment-min-silence-ms", str(sg.min_silence_ms),
+        "--segment-silence-threshold-db", str(sg.silence_threshold_db),
+        "--segment-overlap-seconds", str(sg.overlap_seconds),
         "--demucs-enable", "1" if dc.enable else "0",
         "--demucs-model", dc.model,
         "--demucs-shifts", str(dc.shifts),
         "--demucs-overlap", str(dc.overlap),
+        "--download-audio", "1" if dc.enable else "0",
+        "--audio-output", str(audio_output),
         "--whisper-extra-args", cfg.whisper.extra_args,
     ]
     _run(args)
@@ -283,8 +367,9 @@ def _run_local_whisper(wav_path: str, ja_srt_path: str, cfg: Config) -> None:
         sys.exit(1)
 
     wq = cfg.whisper.quality
+    sg = cfg.whisper.segmentation
     args = [
-        _PYTHON_BIN, str(transcribe_script), wav_path, ja_srt_path,
+        _python_bin(), str(transcribe_script), wav_path, ja_srt_path,
         "--model", whisper_model,
         "--vad-model", vad_model,
         "--language", cfg.whisper.language,
@@ -293,6 +378,12 @@ def _run_local_whisper(wav_path: str, ja_srt_path: str, cfg: Config) -> None:
         "--vad-speech-pad-ms", str(wq.speech_pad_ms),
         "--duplicate-window-ms", str(wq.duplicate_window_ms),
         "--max-subtitle-seconds", str(wq.max_subtitle_seconds),
+        "--segment-enable", "1" if sg.enable else "0",
+        "--segment-seconds", str(sg.segment_seconds),
+        "--segment-search-window-seconds", str(sg.search_window_seconds),
+        "--segment-min-silence-ms", str(sg.min_silence_ms),
+        "--segment-silence-threshold-db", str(sg.silence_threshold_db),
+        "--segment-overlap-seconds", str(sg.overlap_seconds),
     ]
     if cfg.whisper.no_gpu:
         args.append("--no-gpu")
@@ -338,10 +429,13 @@ def _translate(ja_srt: str, zh_srt: str, base_url: str, cfg: Config) -> None:
     td = cfg.translate.dialogue
     tg = cfg.translate.generation
     for k, v in [
+        ("TRANSLATE_FULL_TEXT_FIRST", "1" if tb.full_text_first else "0"),
+        ("TRANSLATE_SENTENCE_SPLIT", "1" if tb.sentence_split else "0"),
         ("TRANSLATE_TARGET_TOKENS", str(tb.target_tokens)),
         ("TRANSLATE_INPUT_TOKEN_BUDGET", str(tb.input_token_budget)),
         ("TRANSLATE_CONTEXT_RESERVE_TOKENS", str(tb.context_reserve_tokens)),
         ("TRANSLATE_MAX_BATCH_SIZE", str(tb.max_batch_size)),
+        ("TRANSLATE_RETRY_BATCH_SIZE", str(tb.retry_batch_size)),
         ("TRANSLATE_MAX_TOKENS", str(tb.max_tokens)),
         ("TRANSLATE_MAX_OUTPUT_TOKENS", str(tb.max_output_tokens)),
         ("TRANSLATE_MIN_OUTPUT_TOKENS", str(tb.min_output_tokens)),
@@ -359,7 +453,7 @@ def _translate(ja_srt: str, zh_srt: str, base_url: str, cfg: Config) -> None:
         env.setdefault(k, v)
     env["NO_PROXY"] = f"localhost,127.0.0.1,{cfg.translate.remote.host}"
 
-    _run([_PYTHON_BIN, str(translate_script), ja_srt, zh_srt], env=env)
+    _run([_python_bin(), str(translate_script), ja_srt, zh_srt], env=env)
 
 
 # ── main ───────────────────────────────────────────────────────────
@@ -370,6 +464,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Subber — 多语种视频听译 -> 中文字幕")
     parser.add_argument("input", nargs="?", help="Input video/audio/srt file")
     parser.add_argument("prefix", nargs="?", help="Output prefix")
+    parser.add_argument(
+        "--demucs",
+        choices=["off", "fast", "best", "custom"],
+        default=None,
+        help="Voice separation mode: off, fast, best, or custom config.",
+    )
     args = parser.parse_args()
 
     if not args.input:
@@ -377,21 +477,20 @@ def main() -> int:
         return 1
 
     cfg = config
+    _apply_demucs_mode(cfg, args.demucs)
+    resolve_whisper_quality(cfg)
     input_path = args.input
 
     p = Path(input_path)
     if args.prefix:
         prefix = args.prefix
     else:
-        stem = p.name
-        if stem.endswith(".ja.srt"):
-            prefix = str(p.with_suffix("").with_suffix(""))
-        else:
-            prefix = str(p.with_suffix(""))
+        prefix = _default_prefix(p)
 
     kind = _detect_input(input_path)
     do_transcribe = True
     do_translate = os.getenv("DO_TRANSLATE", "1") != "0"
+    vocals_input = kind == "audio" and _is_vocals_wav(p)
 
     if kind == "srt":
         do_transcribe = False
@@ -404,6 +503,11 @@ def main() -> int:
         _fail(f"输入文件不存在: {input_path}")
         return 1
 
+    if vocals_input:
+        cfg.demucs.mode = "off"
+        cfg.demucs.enable = False
+        resolve_whisper_quality(cfg)
+
     if do_transcribe:
         _require_cmd("ffmpeg")
 
@@ -414,11 +518,22 @@ def main() -> int:
     _banner()
 
     mode = "听译+翻译" if (do_transcribe and do_translate) else ("只听译" if do_transcribe else "只翻译")
-    demucs_info = f" + Demucs" if (do_transcribe and cfg.demucs.enable) else ""
+    demucs_info = f", Demucs {cfg.demucs.mode}" if (do_transcribe and cfg.demucs.enable) else ", Demucs off"
     _info(f"输入: {Path(input_path).name}  [{kind}, {mode}{demucs_info}]")
     _info(f"听译: {cfg.whisper.remote.host}:{cfg.whisper.remote.port}  |  "
           f"翻译: {cfg.translate.remote.host}:{cfg.translate.remote.port}  |  "
           f"模型: {cfg.whisper.model.file}")
+    if do_transcribe:
+        _info(f"人声分离: {_demucs_label(cfg)}")
+        if vocals_input:
+            _info("人声输入: 已检测到 .vocals.wav，跳过音频提取和 Demucs")
+        _info(f"VAD: {_vad_label(cfg)}")
+        sg = cfg.whisper.segmentation
+        seg_text = (
+            f"on, {sg.segment_seconds}s, overlap={sg.overlap_seconds}s"
+            if sg.enable else "off"
+        )
+        _info(f"分段: {seg_text}")
 
     Path(prefix).parent.mkdir(parents=True, exist_ok=True)
 
@@ -438,7 +553,7 @@ def main() -> int:
             url = _whisper_ready(cfg)
             if url:
                 _ok(f"听译服务已就绪: {url}")
-                _run_remote_whisper(wav_path, ja_srt, cfg)
+                _run_remote_whisper(wav_path, ja_srt, cfg, url)
             elif cfg.whisper.remote.require:
                 _fail(
                     f"听译服务不可达: http://{cfg.whisper.remote.host}:{cfg.whisper.remote.port}\n"
@@ -458,12 +573,14 @@ def main() -> int:
         if not Path(ja_srt).exists():
             _fail(f"找不到字幕文件: {ja_srt}")
             return 1
-
-        _step("准备翻译服务")
-        base_url = _ensure_translate_api(cfg)
+        if not _srt_has_captions(Path(ja_srt)):
+            _fail(f"日文字幕为空或没有有效时间轴: {ja_srt}")
+            _fail("请先重新听译；当前字幕不能进入翻译。")
+            return 1
 
         _step("翻译中文字幕")
         t0 = time.monotonic()
+        base_url = _ensure_translate_api(cfg)
         _translate(ja_srt, zh_srt, base_url, cfg)
         _step_done(time.monotonic() - t0)
 

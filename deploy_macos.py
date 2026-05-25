@@ -106,7 +106,9 @@ def main():
     venv_py = f"{root}/demucs/.venv/bin/python3"
     if not _sh_ok(f"test -x {venv_py}"):
         _sh(f"python3 -m venv {root}/demucs/.venv")
-        _sh(f"{venv_py} -m pip install demucs soundfile -q")
+        _sh(f"{venv_py} -m pip install demucs soundfile fastapi uvicorn -q")
+    else:
+        _sh(f"{venv_py} -m pip install fastapi uvicorn -q")
     ok(f"Demucs: {venv_py}")
 
     print("\n[4/6] 服务脚本 + launchd")
@@ -154,7 +156,12 @@ whisper:
   language: "ja"
   extra_args: "-bo 8 -bs 8 -sow -ml 42 -sns"
   quality:
-    threshold: 0.25; min_silence_ms: 300; speech_pad_ms: 600; duplicate_window_ms: 1500; max_subtitle_seconds: 7
+    profile: "auto"
+    threshold: auto
+    min_silence_ms: auto
+    speech_pad_ms: auto
+    duplicate_window_ms: auto
+    max_subtitle_seconds: 7
 demucs:
   enable: true; model: "htdemucs_ft"; shifts: 1; overlap: 0.25
 audio:
@@ -171,8 +178,8 @@ translate:
   server:
     host: "127.0.0.1"; port: 8081; ctx: 32768; gpu_layers: "auto"; log: "./translate_server.log"
   batch:
-    target_tokens: 12000; input_token_budget: 22528; context_reserve_tokens: 2048; max_batch_size: 120
-    max_tokens: "auto"; max_output_tokens: 24576; min_output_tokens: 1024; stream: true
+    full_text_first: false; sentence_split: true; target_tokens: 8000; input_token_budget: 22528; context_reserve_tokens: 2048; max_batch_size: 80; retry_batch_size: 24
+    max_tokens: "auto"; max_output_tokens: 8192; min_output_tokens: 1024; stream: true
   dialogue:
     gap_seconds: 2.0; hard_gap_seconds: 6.0; prev_context_lines: 12; next_context_lines: 6
   generation:

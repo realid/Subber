@@ -6,6 +6,8 @@ from pathlib import Path
 
 import yaml
 
+AUTO = "auto"
+
 
 def _find_config_path() -> Path:
     env_path = os.getenv("KOTOBA_CONFIG")
@@ -50,13 +52,43 @@ def _env_str(name: str, default: str) -> str:
     return os.getenv(name, default)
 
 
+def _env_auto_float(name: str, default: object) -> float | str:
+    val = os.getenv(name)
+    if val is None:
+        val = default
+    if isinstance(val, str) and val.strip().lower() == AUTO:
+        return AUTO
+    return float(val)
+
+
+def _env_auto_int(name: str, default: object) -> int | str:
+    val = os.getenv(name)
+    if val is None:
+        val = default
+    if isinstance(val, str) and val.strip().lower() == AUTO:
+        return AUTO
+    return int(val)
+
+
 @dataclass
 class WhisperQuality:
-    threshold: float = 0.25
-    min_silence_ms: int = 300
-    speech_pad_ms: int = 600
-    duplicate_window_ms: int = 1500
-    max_subtitle_seconds: int = 7
+    profile: str = AUTO
+    resolved_profile: str = "normal"
+    threshold: float | str = AUTO
+    min_silence_ms: int | str = AUTO
+    speech_pad_ms: int | str = AUTO
+    duplicate_window_ms: int | str = AUTO
+    max_subtitle_seconds: int | str = 7
+
+
+@dataclass
+class WhisperSegmentation:
+    enable: bool = True
+    segment_seconds: int = 1200
+    search_window_seconds: int = 60
+    min_silence_ms: int = 700
+    silence_threshold_db: float = -40.0
+    overlap_seconds: int = 20
 
 
 @dataclass
@@ -91,14 +123,27 @@ class WhisperConfig:
     no_gpu: bool = False
     extra_args: str = "-bo 8 -bs 8 -sow -ml 42 -sns"
     quality: WhisperQuality = field(default_factory=WhisperQuality)
+    segmentation: WhisperSegmentation = field(default_factory=WhisperSegmentation)
+
+
+@dataclass
+class DemucsPreset:
+    model: str = "htdemucs_ft"
+    shifts: int = 1
+    overlap: float = 0.25
 
 
 @dataclass
 class DemucsConfig:
+    mode: str = "fast"
     enable: bool = True
-    model: str = "htdemucs_ft"
+    model: str = "htdemucs"
     shifts: int = 1
-    overlap: float = 0.25
+    overlap: float = 0.10
+    presets: dict[str, DemucsPreset] = field(default_factory=lambda: {
+        "fast": DemucsPreset(model="htdemucs", shifts=1, overlap=0.10),
+        "best": DemucsPreset(model="htdemucs_ft", shifts=1, overlap=0.25),
+    })
 
 
 @dataclass
@@ -139,10 +184,12 @@ class TranslateServer:
 @dataclass
 class TranslateBatch:
     full_text_first: bool = False
-    target_tokens: int = 12000
+    sentence_split: bool = True
+    target_tokens: int = 8000
     input_token_budget: int = 22528
     context_reserve_tokens: int = 2048
-    max_batch_size: int = 120
+    max_batch_size: int = 80
+    retry_batch_size: int = 24
     max_tokens: str = "auto"
     max_output_tokens: int = 24576
     min_output_tokens: int = 1024
@@ -197,6 +244,63 @@ class Config:
     remote_paths: RemotePaths = field(default_factory=RemotePaths)
 
 
+QUALITY_PRESETS: dict[str, WhisperQuality] = {
+    "normal": WhisperQuality(
+        profile="normal",
+        resolved_profile="normal",
+        threshold=0.25,
+        min_silence_ms=300,
+        speech_pad_ms=600,
+        duplicate_window_ms=1500,
+        max_subtitle_seconds=7,
+    ),
+    "demucs": WhisperQuality(
+        profile="demucs",
+        resolved_profile="demucs",
+        threshold=0.15,
+        min_silence_ms=200,
+        speech_pad_ms=1000,
+        duplicate_window_ms=1200,
+        max_subtitle_seconds=7,
+    ),
+    "aggressive": WhisperQuality(
+        profile="aggressive",
+        resolved_profile="aggressive",
+        threshold=0.10,
+        min_silence_ms=150,
+        speech_pad_ms=1500,
+        duplicate_window_ms=1000,
+        max_subtitle_seconds=7,
+    ),
+}
+
+
+def _is_auto(value: object) -> bool:
+    return isinstance(value, str) and value.strip().lower() == AUTO
+
+
+def resolve_whisper_quality(cfg: Config) -> None:
+    q = cfg.whisper.quality
+    profile = str(q.profile or AUTO).strip().lower()
+    if profile == AUTO:
+        resolved = "demucs" if cfg.demucs.enable else "normal"
+    elif profile in QUALITY_PRESETS:
+        resolved = profile
+    elif profile == "custom":
+        resolved = "normal"
+    else:
+        resolved = "demucs" if cfg.demucs.enable else "normal"
+        q.profile = AUTO
+
+    preset = QUALITY_PRESETS[resolved]
+    q.resolved_profile = resolved
+    q.threshold = float(preset.threshold if _is_auto(q.threshold) else q.threshold)
+    q.min_silence_ms = int(preset.min_silence_ms if _is_auto(q.min_silence_ms) else q.min_silence_ms)
+    q.speech_pad_ms = int(preset.speech_pad_ms if _is_auto(q.speech_pad_ms) else q.speech_pad_ms)
+    q.duplicate_window_ms = int(preset.duplicate_window_ms if _is_auto(q.duplicate_window_ms) else q.duplicate_window_ms)
+    q.max_subtitle_seconds = int(preset.max_subtitle_seconds if _is_auto(q.max_subtitle_seconds) else q.max_subtitle_seconds)
+
+
 def _merge_whisper(yaml_section: dict | None) -> WhisperConfig:
     if not yaml_section:
         return WhisperConfig()
@@ -204,6 +308,7 @@ def _merge_whisper(yaml_section: dict | None) -> WhisperConfig:
     model = yaml_section.get("model") or {}
     vad = yaml_section.get("vad") or {}
     quality = yaml_section.get("quality") or {}
+    segmentation = yaml_section.get("segmentation") or {}
     return WhisperConfig(
         remote=WhisperRemote(
             host=_env_str("WHISPER_REMOTE_HOST", remote.get("host", "192.168.1.6")),
@@ -226,23 +331,64 @@ def _merge_whisper(yaml_section: dict | None) -> WhisperConfig:
         no_gpu=_env_bool("WHISPER_NO_GPU", yaml_section.get("no_gpu", False)),
         extra_args=_env_str("WHISPER_EXTRA_ARGS", yaml_section.get("extra_args", "-bo 8 -bs 8 -sow -ml 42 -sns")),
         quality=WhisperQuality(
-            threshold=_env_float("VAD_THRESHOLD", quality.get("threshold", 0.25)),
-            min_silence_ms=_env_int("VAD_MIN_SILENCE_MS", quality.get("min_silence_ms", 300)),
-            speech_pad_ms=_env_int("VAD_SPEECH_PAD_MS", quality.get("speech_pad_ms", 600)),
-            duplicate_window_ms=_env_int("DUPLICATE_WINDOW_MS", quality.get("duplicate_window_ms", 1500)),
-            max_subtitle_seconds=_env_int("MAX_SUBTITLE_SECONDS", quality.get("max_subtitle_seconds", 7)),
+            profile=_env_str("VAD_PROFILE", str(quality.get("profile", AUTO))).strip().lower(),
+            threshold=_env_auto_float("VAD_THRESHOLD", quality.get("threshold", AUTO)),
+            min_silence_ms=_env_auto_int("VAD_MIN_SILENCE_MS", quality.get("min_silence_ms", AUTO)),
+            speech_pad_ms=_env_auto_int("VAD_SPEECH_PAD_MS", quality.get("speech_pad_ms", AUTO)),
+            duplicate_window_ms=_env_auto_int("DUPLICATE_WINDOW_MS", quality.get("duplicate_window_ms", AUTO)),
+            max_subtitle_seconds=_env_auto_int("MAX_SUBTITLE_SECONDS", quality.get("max_subtitle_seconds", 7)),
+        ),
+        segmentation=WhisperSegmentation(
+            enable=_env_bool("WHISPER_SEGMENT_ENABLE", segmentation.get("enable", True)),
+            segment_seconds=_env_int("WHISPER_SEGMENT_SECONDS", segmentation.get("segment_seconds", 1200)),
+            search_window_seconds=_env_int("WHISPER_SEGMENT_SEARCH_WINDOW_SECONDS", segmentation.get("search_window_seconds", 60)),
+            min_silence_ms=_env_int("WHISPER_SEGMENT_MIN_SILENCE_MS", segmentation.get("min_silence_ms", 700)),
+            silence_threshold_db=_env_float("WHISPER_SEGMENT_SILENCE_THRESHOLD_DB", segmentation.get("silence_threshold_db", -40.0)),
+            overlap_seconds=_env_int("WHISPER_SEGMENT_OVERLAP_SECONDS", segmentation.get("overlap_seconds", 20)),
         ),
     )
 
 
 def _merge_demucs(yaml_section: dict | None) -> DemucsConfig:
-    if not yaml_section:
-        return DemucsConfig()
+    yaml_section = yaml_section or {}
+    presets_raw = yaml_section.get("presets") or {}
+    presets = {
+        "fast": DemucsPreset(model="htdemucs", shifts=1, overlap=0.10),
+        "best": DemucsPreset(model="htdemucs_ft", shifts=1, overlap=0.25),
+    }
+    for name, values in presets_raw.items():
+        if not isinstance(values, dict):
+            continue
+        current = presets.get(name, DemucsPreset())
+        presets[name] = DemucsPreset(
+            model=str(values.get("model", current.model)),
+            shifts=int(values.get("shifts", current.shifts)),
+            overlap=float(values.get("overlap", current.overlap)),
+        )
+
+    default_mode = yaml_section.get("mode")
+    if default_mode is None and any(key in yaml_section for key in ("model", "shifts", "overlap")):
+        default_mode = "custom"
+    mode = _env_str("DEMUCS_MODE", str(default_mode or "fast")).strip().lower()
+    if mode not in {"off", "fast", "best", "custom"}:
+        mode = "fast"
+
+    legacy_enable = _env_bool("DEMUCS_ENABLE", yaml_section.get("enable", mode != "off"))
+    if not legacy_enable:
+        mode = "off"
+
+    selected = presets.get(mode) if mode in {"fast", "best"} else None
+    default_model = selected.model if selected else yaml_section.get("model", "htdemucs")
+    default_shifts = selected.shifts if selected else yaml_section.get("shifts", 1)
+    default_overlap = selected.overlap if selected else yaml_section.get("overlap", 0.10)
+
     return DemucsConfig(
-        enable=_env_bool("DEMUCS_ENABLE", yaml_section.get("enable", True)),
-        model=_env_str("DEMUCS_MODEL", yaml_section.get("model", "htdemucs_ft")),
-        shifts=_env_int("DEMUCS_SHIFTS", yaml_section.get("shifts", 1)),
-        overlap=_env_float("DEMUCS_OVERLAP", yaml_section.get("overlap", 0.25)),
+        mode=mode,
+        enable=mode != "off",
+        model=_env_str("DEMUCS_MODEL", default_model),
+        shifts=_env_int("DEMUCS_SHIFTS", default_shifts),
+        overlap=_env_float("DEMUCS_OVERLAP", default_overlap),
+        presets=presets,
     )
 
 
@@ -288,10 +434,12 @@ def _merge_translate(yaml_section: dict | None) -> TranslateConfig:
         ),
         batch=TranslateBatch(
             full_text_first=_env_bool("TRANSLATE_FULL_TEXT_FIRST", batch.get("full_text_first", False)),
-            target_tokens=_env_int("TRANSLATE_TARGET_TOKENS", batch.get("target_tokens", 12000)),
+            sentence_split=_env_bool("TRANSLATE_SENTENCE_SPLIT", batch.get("sentence_split", True)),
+            target_tokens=_env_int("TRANSLATE_TARGET_TOKENS", batch.get("target_tokens", 8000)),
             input_token_budget=_env_int("TRANSLATE_INPUT_TOKEN_BUDGET", batch.get("input_token_budget", 22528)),
             context_reserve_tokens=_env_int("TRANSLATE_CONTEXT_RESERVE_TOKENS", batch.get("context_reserve_tokens", 2048)),
-            max_batch_size=_env_int("TRANSLATE_MAX_BATCH_SIZE", batch.get("max_batch_size", 120)),
+            max_batch_size=_env_int("TRANSLATE_MAX_BATCH_SIZE", batch.get("max_batch_size", 80)),
+            retry_batch_size=_env_int("TRANSLATE_RETRY_BATCH_SIZE", batch.get("retry_batch_size", 24)),
             max_tokens=_env_str("TRANSLATE_MAX_TOKENS", str(batch.get("max_tokens", "auto"))),
             max_output_tokens=_env_int("TRANSLATE_MAX_OUTPUT_TOKENS", batch.get("max_output_tokens", 24576)),
             min_output_tokens=_env_int("TRANSLATE_MIN_OUTPUT_TOKENS", batch.get("min_output_tokens", 1024)),

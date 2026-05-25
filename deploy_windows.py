@@ -206,9 +206,11 @@ def ensure_demucs(ssh_target: str, root: str) -> str:
         if _ps_stream(ssh_target, f"""New-Item -ItemType Directory -Force -Path '{root}/demucs' | Out-Null
 python -m venv '{root}/demucs/.venv'
 & '{venv_python}' -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu121 -q
-& '{venv_python}' -m pip install demucs soundfile -q
+& '{venv_python}' -m pip install demucs soundfile fastapi uvicorn -q
 Write-Output 'OK'""") != 0:
             die("Demucs 安装失败")
+    else:
+        _ps_runcode(ssh_target, f"& '{venv_python}' -m pip install fastapi uvicorn -q")
 
     if not model_ok:
         info(f"下载 Demucs 模型 {DEMUCS_MODEL_NAME} (~80 MB) ...")
@@ -316,10 +318,11 @@ whisper:
   no_gpu: false
   extra_args: "-bo 8 -bs 8 -sow -ml 42 -sns"
   quality:
-    threshold: 0.25
-    min_silence_ms: 300
-    speech_pad_ms: 600
-    duplicate_window_ms: 1500
+    profile: "auto"
+    threshold: auto
+    min_silence_ms: auto
+    speech_pad_ms: auto
+    duplicate_window_ms: auto
     max_subtitle_seconds: 7
 
 demucs:
@@ -355,12 +358,14 @@ translate:
     log: "./translate_server.log"
   batch:
     full_text_first: false
-    target_tokens: 12000
+    sentence_split: true
+    target_tokens: 8000
     input_token_budget: 22528
     context_reserve_tokens: 2048
-    max_batch_size: 120
+    max_batch_size: 80
+    retry_batch_size: 24
     max_tokens: "auto"
-    max_output_tokens: 24576
+    max_output_tokens: 8192
     min_output_tokens: 1024
     stream: true
     prompt_overhead_tokens: 360
