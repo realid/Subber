@@ -240,6 +240,8 @@ def run_job(job_id: str, args: list[str], input_path: Path, job_dir: Path, query
             else:
                 job["state"] = "failed"
                 job["error"] = f"transcription exited with code {code}"
+                # Clean up failed job files immediately
+                shutil.rmtree(str(job_dir), ignore_errors=True)
     except Exception as exc:
         with jobs_lock:
             job = jobs.get(job_id)
@@ -247,6 +249,8 @@ def run_job(job_id: str, args: list[str], input_path: Path, job_dir: Path, query
                 return
             job["state"] = "failed"
             job["error"] = str(exc)
+        # Clean up failed job files immediately
+        shutil.rmtree(str(job_dir), ignore_errors=True)
 
 
 class Handler(BaseHTTPRequestHandler):
