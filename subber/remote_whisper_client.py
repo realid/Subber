@@ -234,7 +234,7 @@ class TerminalProgress:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("base_url")
-    parser.add_argument("input_wav", type=Path)
+    parser.add_argument("input_audio", type=Path)
     parser.add_argument("output_srt", type=Path)
     parser.add_argument("--model", default=os.getenv("WHISPER_MODEL_FILE", "ggml-large-v3.bin"))
     parser.add_argument("--vad-model", default=os.getenv("VAD_MODEL_FILE", "ggml-silero-v6.2.0.bin"))
@@ -257,6 +257,7 @@ def main() -> int:
     parser.add_argument("--demucs-overlap", default=os.getenv("DEMUCS_OVERLAP", "0.25"))
     parser.add_argument("--download-audio", default=os.getenv("WHISPER_DOWNLOAD_AUDIO", "auto"))
     parser.add_argument("--audio-output", type=Path)
+    parser.add_argument("--job-mode", choices=["transcribe", "demucs"], default="transcribe")
     args = parser.parse_args()
 
     params = {
@@ -279,6 +280,8 @@ def main() -> int:
         "demucs_model": args.demucs_model,
         "demucs_shifts": args.demucs_shifts,
         "demucs_overlap": args.demucs_overlap,
+        "job_mode": args.job_mode,
+        "input_ext": args.input_audio.suffix.lstrip(".").lower() or "wav",
     }
     url = args.base_url.rstrip("/")
     client = httpx.Client(trust_env=False, timeout=httpx.Timeout(30, read=None, write=120, pool=30))
@@ -307,7 +310,7 @@ def main() -> int:
     download_audio = str(args.download_audio).strip().lower()
     should_download_audio = (
         download_audio in {"1", "true", "yes", "on"}
-        or (download_audio == "auto" and args.demucs_enable != "0")
+        or (download_audio == "auto" and (args.demucs_enable != "0" or args.job_mode == "demucs"))
     )
     audio_output = args.audio_output or default_audio_output(args.output_srt)
 
@@ -325,14 +328,14 @@ def main() -> int:
             pass
 
     try:
-        total_bytes = args.input_wav.stat().st_size
+        total_bytes = args.input_audio.stat().st_size
         upload_progress = make_upload_progress(console) if console is not None else None
         upload_task = None
-        terminal_upload = None if upload_progress is not None else TerminalProgress("上传 WAV", total=total_bytes, bytes_mode=True)
+        terminal_upload = None if upload_progress is not None else TerminalProgress("上传音频", total=total_bytes, bytes_mode=True)
 
         def upload_body():
             uploaded = 0
-            with args.input_wav.open("rb") as source:
+            with args.input_audio.open("rb") as source:
                 while True:
                     data = source.read(1024 * 1024)
                     if not data:
@@ -346,7 +349,7 @@ def main() -> int:
 
         if upload_progress is not None:
             upload_progress.start()
-            upload_task = upload_progress.add_task("上传 WAV", total=total_bytes)
+            upload_task = upload_progress.add_task("上传音频", total=total_bytes)
         first_upload_failure: float | None = None
         last_upload_warning = 0.0
         try:
@@ -359,7 +362,7 @@ def main() -> int:
                     response = client.post(
                         f"{url}/jobs",
                         params=params,
-                        headers={"Content-Length": str(total_bytes), "Content-Type": "audio/wav"},
+                        headers={"Content-Length": str(total_bytes), "Content-Type": "application/octet-stream"},
                         content=upload_body(),
                     )
                     break
@@ -621,34 +624,35 @@ def main() -> int:
             finish_stage_progress(done=True)
             stop_rich_progress()
 
-        first_result_failure: float | None = None
-        last_result_warning = 0.0
-        while True:
-            try:
-                result = client.get(f"{url}/jobs/{job_id}/result")
-                result.raise_for_status()
-                break
-            except (httpx.RequestError, httpx.HTTPStatusError) as exc:
-                if not is_retryable_http_error(exc):
-                    raise
-                now = time.monotonic()
-                if first_result_failure is None:
-                    first_result_failure = now
-                outage = now - first_result_failure
-                if retry_limit_reached(outage, status_retry_seconds):
-                    raise RuntimeError(
-                        f"远程结果连续 {format_duration(outage)} 无响应: {exc}"
-                    ) from exc
-                if now - last_result_warning >= heartbeat_seconds:
-                    elapsed = format_duration(now - run_started)
-                    print(f"远程结果: 下载暂时无响应 • 已运行 {elapsed} • 继续重试", flush=True)
-                    last_result_warning = now
-                time.sleep(1)
-        if not srt_has_captions(result.content):
-            raise RuntimeError("远程返回空字幕或无有效时间轴，听译失败")
-        tmp_output = args.output_srt.with_name(f"{args.output_srt.name}.tmp")
-        tmp_output.write_bytes(result.content)
-        tmp_output.replace(args.output_srt)
+        if args.job_mode == "transcribe":
+            first_result_failure: float | None = None
+            last_result_warning = 0.0
+            while True:
+                try:
+                    result = client.get(f"{url}/jobs/{job_id}/result")
+                    result.raise_for_status()
+                    break
+                except (httpx.RequestError, httpx.HTTPStatusError) as exc:
+                    if not is_retryable_http_error(exc):
+                        raise
+                    now = time.monotonic()
+                    if first_result_failure is None:
+                        first_result_failure = now
+                    outage = now - first_result_failure
+                    if retry_limit_reached(outage, status_retry_seconds):
+                        raise RuntimeError(
+                            f"远程结果连续 {format_duration(outage)} 无响应: {exc}"
+                        ) from exc
+                    if now - last_result_warning >= heartbeat_seconds:
+                        elapsed = format_duration(now - run_started)
+                        print(f"远程结果: 下载暂时无响应 • 已运行 {elapsed} • 继续重试", flush=True)
+                        last_result_warning = now
+                    time.sleep(1)
+            if not srt_has_captions(result.content):
+                raise RuntimeError("远程返回空字幕或无有效时间轴，听译失败")
+            tmp_output = args.output_srt.with_name(f"{args.output_srt.name}.tmp")
+            tmp_output.write_bytes(result.content)
+            tmp_output.replace(args.output_srt)
         if should_download_audio:
             audio_tmp = audio_output.with_name(f"{audio_output.name}.tmp")
             audio_progress = None
@@ -690,6 +694,8 @@ def main() -> int:
                 print(f"人声音频: {audio_output}", flush=True)
             except FileNotFoundError:
                 audio_tmp.unlink(missing_ok=True)
+                if args.job_mode == "demucs":
+                    raise RuntimeError("远端没有返回人声音频，Demucs 阶段失败")
             except Exception:
                 if audio_progress is not None:
                     audio_progress.stop()
@@ -699,7 +705,10 @@ def main() -> int:
                 raise
         client.delete(f"{url}/jobs/{job_id}").raise_for_status()
         job_id = ""
-        print(f"远程听译完成: {args.output_srt}", flush=True)
+        if args.job_mode == "demucs":
+            print("远程人声分离完成", flush=True)
+        else:
+            print(f"远程听译完成: {args.output_srt}", flush=True)
         return 0
     except KeyboardInterrupt:
         if job_id:

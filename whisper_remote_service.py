@@ -81,6 +81,13 @@ def query_value(query: dict[str, list[str]], name: str, default: str) -> str:
     return values[0] if values else default
 
 
+def safe_audio_ext(value: str) -> str:
+    ext = value.strip().lower().lstrip(".")
+    if ext in {"wav", "flac", "mp3", "m4a", "aac", "ogg", "opus", "wma"}:
+        return ext
+    return "wav"
+
+
 def job_public(job: dict[str, object]) -> dict[str, object]:
     public = {
         key: job.get(key)
@@ -380,6 +387,31 @@ def run_process(job_id: str, args: list[str], progress_stage: str | None = None)
 def separate_vocals(job_id: str, input_path: Path, job_dir: Path, query: dict[str, list[str]]) -> Path:
     input_meta = validate_audio(job_id, "input", input_path)
     if not bool_value(query_value(query, "demucs_enable", "1")):
+        if input_path.suffix.lower() != ".wav":
+            normalized_input = job_dir / "input.16k.wav"
+            log_event(logging.INFO, "input_normalize_start", job_id=job_id, input=str(input_path), output=str(normalized_input))
+            set_job_progress(job_id, "normalizing")
+            code = run_process(
+                job_id,
+                [
+                    FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+                    "-i", str(input_path),
+                    "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
+                    str(normalized_input),
+                ],
+                "normalizing",
+            )
+            if code != 0:
+                log_event(logging.ERROR, "input_normalize_failed", job_id=job_id, exit_code=code)
+                raise RuntimeError(f"ffmpeg input normalize exited with code {code}")
+            validate_audio(
+                job_id,
+                "normalized_input",
+                normalized_input,
+                reference_duration=float(input_meta["duration_seconds"]),
+                require_signal=True,
+            )
+            return normalized_input
         log_event(
             logging.INFO,
             "demucs_skip_fast_path",
@@ -406,6 +438,29 @@ def separate_vocals(job_id: str, input_path: Path, job_dir: Path, query: dict[st
     shifts = query_value(query, "demucs_shifts", "1")
     overlap = query_value(query, "demucs_overlap", "0.25")
     demucs_root = job_dir / "demucs"
+    demucs_input = job_dir / "demucs_input.wav"
+    log_event(logging.INFO, "demucs_input_prepare_start", job_id=job_id, input=str(input_path), output=str(demucs_input))
+    set_job_progress(job_id, "normalizing")
+    code = run_process(
+        job_id,
+        [
+            FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(input_path),
+            "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+            str(demucs_input),
+        ],
+        "normalizing",
+    )
+    if code != 0:
+        log_event(logging.ERROR, "demucs_input_prepare_failed", job_id=job_id, exit_code=code)
+        raise RuntimeError(f"ffmpeg Demucs input prepare exited with code {code}")
+    validate_audio(
+        job_id,
+        "demucs_input",
+        demucs_input,
+        reference_duration=float(input_meta["duration_seconds"]),
+        require_signal=True,
+    )
     log_event(
         logging.INFO,
         "demucs_start",
@@ -413,7 +468,7 @@ def separate_vocals(job_id: str, input_path: Path, job_dir: Path, query: dict[st
         model=model,
         shifts=shifts,
         overlap=overlap,
-        input=str(input_path),
+        input=str(demucs_input),
         output_root=str(demucs_root),
     )
     set_job_progress(job_id, "separating")
@@ -428,7 +483,7 @@ def separate_vocals(job_id: str, input_path: Path, job_dir: Path, query: dict[st
             "--shifts", shifts,
             "--overlap", overlap,
             "-o", str(demucs_root),
-            str(input_path),
+            str(demucs_input),
         ],
         "separating",
     )
@@ -438,7 +493,7 @@ def separate_vocals(job_id: str, input_path: Path, job_dir: Path, query: dict[st
 
     # Demucs done, move to normalization
 
-    vocals = demucs_root / model / input_path.stem / "vocals.wav"
+    vocals = demucs_root / model / demucs_input.stem / "vocals.wav"
     if not vocals.exists():
         log_event(logging.ERROR, "demucs_output_missing", job_id=job_id, vocals=str(vocals))
         raise RuntimeError(f"Demucs vocals output not found: {vocals}")
@@ -503,6 +558,7 @@ def separate_vocals(job_id: str, input_path: Path, job_dir: Path, query: dict[st
 
 def run_job(job_id: str, args: list[str], input_path: Path, job_dir: Path, query: dict[str, list[str]]) -> None:
     started = time.monotonic()
+    job_mode = query_value(query, "job_mode", "transcribe").strip().lower()
     log_event(
         logging.INFO,
         "job_start",
@@ -510,9 +566,31 @@ def run_job(job_id: str, args: list[str], input_path: Path, job_dir: Path, query
         input=str(input_path),
         output=str(job_dir / "output.ja.srt"),
         demucs_enable=query_value(query, "demucs_enable", "1"),
+        job_mode=job_mode,
     )
     try:
         transcribe_input = separate_vocals(job_id, input_path, job_dir, query)
+        if job_mode == "demucs":
+            with jobs_lock:
+                job = jobs.get(job_id)
+                if not job:
+                    log_event(logging.WARNING, "job_missing_after_demucs", job_id=job_id)
+                    return
+                if job["state"] == "cancelled":
+                    log_event(logging.INFO, "job_cancelled_after_demucs", job_id=job_id)
+                    return
+                job["state"] = "completed"
+                job["stage"] = "completed"
+                job["percent"] = 100
+            log_event(
+                logging.INFO,
+                "job_complete",
+                job_id=job_id,
+                mode=job_mode,
+                audio=str(transcribe_input),
+                elapsed_seconds=round(time.monotonic() - started, 3),
+            )
+            return
         args = args.copy()
         args[2] = str(transcribe_input)
         if transcribe_input == input_path:
@@ -592,7 +670,7 @@ async def create_job(request: Request) -> dict[str, str]:
     job_id = uuid.uuid4().hex
     job_dir = ROOT / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
-    input_path = job_dir / "input.wav"
+    input_path = job_dir / f"input.{safe_audio_ext(query_value(query, 'input_ext', 'wav'))}"
     output_path = job_dir / "output.ja.srt"
 
     received = 0
@@ -650,6 +728,11 @@ async def create_job(request: Request) -> dict[str, str]:
         "--whisper-extra-args", query_value(query, "whisper_extra_args", "-bo 8 -bs 8 -sow -ml 42 -sns"),
         "--progress-events",
     ]
+    job_mode = query_value(query, "job_mode", "transcribe").strip().lower()
+    if job_mode not in {"transcribe", "demucs"}:
+        log_event(logging.WARNING, "job_create_rejected", reason="bad_job_mode", job_mode=job_mode)
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise HTTPException(status_code=400, detail="bad job_mode")
     job = {
         "id": job_id, "state": "queued", "stage": "queued", "percent": None,
         "error": "", "logs": [],

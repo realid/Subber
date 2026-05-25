@@ -13,7 +13,9 @@ from pathlib import Path
 
 WHISPER_MODEL_FILE = "ggml-large-v3.bin"
 VAD_MODEL_FILE = "ggml-silero-v6.2.0.bin"
-TRANSLATE_MODEL_FILE = "HY-MT1.5-7B-Q8_0.gguf"
+TRANSLATE_MODEL_FILE = "Sakura-Galtransl-14B-v3.8-Q4_K_M.gguf"
+TRANSLATE_MODEL_REPO = "SakuraLLM/Sakura-GalTransl-14B-v3.8"
+TRANSLATE_MODEL_ALIAS = "sakura-galtransl-14b"
 PROJECT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = PROJECT_DIR / "config.yaml"
 ssh_target = ""
@@ -98,8 +100,8 @@ def main():
     ok("llama-server 已就绪")
 
     if not _sh_ok(f"test -f {root}/models/{TRANSLATE_MODEL_FILE}"):
-        info(f"下载 {TRANSLATE_MODEL_FILE} (~8 GB) ...")
-        _sh(f"hf download tencent/HY-MT1.5-7B-GGUF {TRANSLATE_MODEL_FILE} --local-dir {root}/models --quiet")
+        info(f"下载 {TRANSLATE_MODEL_FILE} (~10 GB) ...")
+        _sh(f"hf download {TRANSLATE_MODEL_REPO} {TRANSLATE_MODEL_FILE} --local-dir {root}/models --quiet")
     ok(f"翻译模型: {TRANSLATE_MODEL_FILE}")
 
     print("\n[3/6] Demucs")
@@ -122,7 +124,7 @@ def main():
     ll_dir = f"{root}/llama"
     server = _sh("command -v llama-server").strip()
     model = f"{root}/models/{TRANSLATE_MODEL_FILE}"
-    _sh(f"cat > {ll_dir}/start_translate.sh << 'EOF'\n#!/bin/bash\nset -euo pipefail\npgrep -f 'llama-server.*8081' >/dev/null 2>&1 && exit 0\nnohup {server} -m {model} --host 0.0.0.0 --port 8081 --alias hy-mt1.5-7b --ctx-size 32768 --n-gpu-layers 99 --log-disable >> {ll_dir}/translate_server.log 2>&1 &\necho started\nEOF\nchmod +x {ll_dir}/start_translate.sh")
+    _sh(f"cat > {ll_dir}/start_translate.sh << 'EOF'\n#!/bin/bash\nset -euo pipefail\npgrep -f 'llama-server.*8081' >/dev/null 2>&1 && exit 0\nnohup {server} -m {model} --host 0.0.0.0 --port 8081 --alias {TRANSLATE_MODEL_ALIAS} --ctx-size 32768 --n-gpu-layers 99 --log-disable >> {ll_dir}/translate_server.log 2>&1 &\necho started\nEOF\nchmod +x {ll_dir}/start_translate.sh")
     _sh(f"cat > {ll_dir}/stop_translate.sh << 'EOF'\n#!/bin/bash\npkill -f 'llama-server.*8081' || true\nEOF\nchmod +x {ll_dir}/stop_translate.sh")
 
     for label, script in [("com.subber.whisper", f"{whisper_dir}/start_whisper_service.sh"),
@@ -166,6 +168,7 @@ demucs:
   enable: true; model: "htdemucs_ft"; shifts: 1; overlap: 0.25
 audio:
   filter: ""
+  upload_format: "auto"
 translate:
   remote:
     host: "{host}"
@@ -174,7 +177,7 @@ translate:
     require: false
   model:
     file: "{TRANSLATE_MODEL_FILE}"
-    alias: "hy-mt1.5-7b"
+    alias: "{TRANSLATE_MODEL_ALIAS}"
   server:
     host: "127.0.0.1"; port: 8081; ctx: 32768; gpu_layers: "auto"; log: "./translate_server.log"
   batch:
@@ -183,7 +186,7 @@ translate:
   dialogue:
     gap_seconds: 2.0; hard_gap_seconds: 6.0; prev_context_lines: 12; next_context_lines: 6
   generation:
-    temperature: 0.2; top_p: 0.9; top_k: 20; repeat_penalty: 1.05
+    temperature: 0.3; top_p: 0.8; top_k: 20; repeat_penalty: 1.05
 remote_paths:
   whisper_root: "{whisper_dir}"; models_dir: "{root}/models"
   demucs_python: "{venv_py}"; demucs_jobs: "{root}/demucs/jobs"

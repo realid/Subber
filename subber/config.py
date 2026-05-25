@@ -84,11 +84,11 @@ class WhisperQuality:
 @dataclass
 class WhisperSegmentation:
     enable: bool = True
-    segment_seconds: int = 1200
+    segment_seconds: int = 900
     search_window_seconds: int = 60
     min_silence_ms: int = 700
     silence_threshold_db: float = -40.0
-    overlap_seconds: int = 20
+    overlap_seconds: int = 30
 
 
 @dataclass
@@ -149,6 +149,7 @@ class DemucsConfig:
 @dataclass
 class AudioConfig:
     filter: str = ""
+    upload_format: str = AUTO
 
 
 @dataclass
@@ -165,9 +166,9 @@ class TranslateRemote:
 
 @dataclass
 class TranslateModel:
-    repo: str = "tencent/HY-MT1.5-7B-GGUF"
-    file: str = "HY-MT1.5-7B-Q8_0.gguf"
-    alias: str = "hy-mt1.5-7b"
+    repo: str = "SakuraLLM/Sakura-GalTransl-14B-v3.8"
+    file: str = "Sakura-Galtransl-14B-v3.8-Q4_K_M.gguf"
+    alias: str = "sakura-galtransl-14b"
 
 
 @dataclass
@@ -209,8 +210,8 @@ class TranslateDialogue:
 
 @dataclass
 class TranslateGeneration:
-    temperature: float = 0.2
-    top_p: float = 0.9
+    temperature: float = 0.3
+    top_p: float = 0.8
     top_k: int = 20
     repeat_penalty: float = 1.05
 
@@ -340,11 +341,11 @@ def _merge_whisper(yaml_section: dict | None) -> WhisperConfig:
         ),
         segmentation=WhisperSegmentation(
             enable=_env_bool("WHISPER_SEGMENT_ENABLE", segmentation.get("enable", True)),
-            segment_seconds=_env_int("WHISPER_SEGMENT_SECONDS", segmentation.get("segment_seconds", 1200)),
+            segment_seconds=_env_int("WHISPER_SEGMENT_SECONDS", segmentation.get("segment_seconds", 900)),
             search_window_seconds=_env_int("WHISPER_SEGMENT_SEARCH_WINDOW_SECONDS", segmentation.get("search_window_seconds", 60)),
             min_silence_ms=_env_int("WHISPER_SEGMENT_MIN_SILENCE_MS", segmentation.get("min_silence_ms", 700)),
             silence_threshold_db=_env_float("WHISPER_SEGMENT_SILENCE_THRESHOLD_DB", segmentation.get("silence_threshold_db", -40.0)),
-            overlap_seconds=_env_int("WHISPER_SEGMENT_OVERLAP_SECONDS", segmentation.get("overlap_seconds", 20)),
+            overlap_seconds=_env_int("WHISPER_SEGMENT_OVERLAP_SECONDS", segmentation.get("overlap_seconds", 30)),
         ),
     )
 
@@ -395,7 +396,13 @@ def _merge_demucs(yaml_section: dict | None) -> DemucsConfig:
 def _merge_audio(yaml_section: dict | None) -> AudioConfig:
     if not yaml_section:
         return AudioConfig()
-    return AudioConfig(filter=_env_str("AUDIO_FILTER", yaml_section.get("filter", "")))
+    upload_format = _env_str("AUDIO_UPLOAD_FORMAT", yaml_section.get("upload_format", AUTO)).strip().lower()
+    if upload_format not in {AUTO, "wav", "flac"}:
+        upload_format = AUTO
+    return AudioConfig(
+        filter=_env_str("AUDIO_FILTER", yaml_section.get("filter", "")),
+        upload_format=upload_format,
+    )
 
 
 def _merge_translate(yaml_section: dict | None) -> TranslateConfig:
@@ -419,9 +426,9 @@ def _merge_translate(yaml_section: dict | None) -> TranslateConfig:
             stop_on_exit=_env_bool("TRANSLATE_REMOTE_STOP_ON_EXIT", remote.get("stop_on_exit", False)),
         ),
         model=TranslateModel(
-            repo=_env_str("TRANSLATE_MODEL_REPO", model.get("repo", "tencent/HY-MT1.5-7B-GGUF")),
-            file=_env_str("TRANSLATE_MODEL_FILE", model.get("file", "HY-MT1.5-7B-Q8_0.gguf")),
-            alias=_env_str("OPENAI_MODEL", model.get("alias", "hy-mt1.5-7b")),
+            repo=_env_str("TRANSLATE_MODEL_REPO", model.get("repo", "SakuraLLM/Sakura-GalTransl-14B-v3.8")),
+            file=_env_str("TRANSLATE_MODEL_FILE", model.get("file", "Sakura-Galtransl-14B-v3.8-Q4_K_M.gguf")),
+            alias=_env_str("OPENAI_MODEL", model.get("alias", "sakura-galtransl-14b")),
         ),
         server=TranslateServer(
             auto_start=_env_bool("TRANSLATE_AUTO_START", server.get("auto_start", True)),
@@ -455,8 +462,8 @@ def _merge_translate(yaml_section: dict | None) -> TranslateConfig:
             next_context_lines=_env_int("TRANSLATE_NEXT_CONTEXT_LINES", dialogue.get("next_context_lines", 6)),
         ),
         generation=TranslateGeneration(
-            temperature=_env_float("TRANSLATE_TEMPERATURE", generation.get("temperature", 0.2)),
-            top_p=_env_float("TRANSLATE_TOP_P", generation.get("top_p", 0.9)),
+            temperature=_env_float("TRANSLATE_TEMPERATURE", generation.get("temperature", 0.3)),
+            top_p=_env_float("TRANSLATE_TOP_P", generation.get("top_p", 0.8)),
             top_k=_env_int("TRANSLATE_TOP_K", generation.get("top_k", 20)),
             repeat_penalty=_env_float("TRANSLATE_REPEAT_PENALTY", generation.get("repeat_penalty", 1.05)),
         ),

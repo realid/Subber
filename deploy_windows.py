@@ -23,7 +23,9 @@ WHISPER_CUDA_VER = "12.4.0"
 WHISPER_MODEL_FILE = "ggml-large-v3.bin"
 VAD_MODEL_FILE = "ggml-silero-v6.2.0.bin"
 LLAMA_RELEASE = "b4783"
-TRANSLATE_MODEL_FILE = "HY-MT1.5-7B-Q8_0.gguf"
+TRANSLATE_MODEL_FILE = "Sakura-Galtransl-14B-v3.8-Q4_K_M.gguf"
+TRANSLATE_MODEL_REPO = "SakuraLLM/Sakura-GalTransl-14B-v3.8"
+TRANSLATE_MODEL_ALIAS = "sakura-galtransl-14b"
 DEMUCS_MODEL_NAME = "htdemucs_ft"
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -185,8 +187,8 @@ Write-Output 'OK'""")
 
     model_path = f"{models}/{TRANSLATE_MODEL_FILE}"
     if not _check_exists(ssh_target, model_path):
-        info(f"下载 {TRANSLATE_MODEL_FILE} (~8 GB) ...")
-        if _ps_stream(ssh_target, f"{_proxy_env()}$env:PYTHONIOENCODING='utf-8';hf download tencent/HY-MT1.5-7B-GGUF {TRANSLATE_MODEL_FILE} --local-dir {models}") != 0:
+        info(f"下载 {TRANSLATE_MODEL_FILE} (~10 GB) ...")
+        if _ps_stream(ssh_target, f"{_proxy_env()}$env:PYTHONIOENCODING='utf-8';hf download {TRANSLATE_MODEL_REPO} {TRANSLATE_MODEL_FILE} --local-dir {models}") != 0:
             die(f"翻译模型下载失败")
     ok(f"翻译模型: {model_path}")
     return server
@@ -266,7 +268,7 @@ Write-Output 'OK'""")
 
     _ps_stream(ssh_target, f"""@"
 `$env:PYTHONIOENCODING = 'utf-8'
-& '{llama_server_path}' -m '{model_path}' --host 0.0.0.0 --port 8081 --alias hy-mt1.5-7b --ctx-size 32768 --n-gpu-layers 99 --log-disable *> '{tlog}'
+& '{llama_server_path}' -m '{model_path}' --host 0.0.0.0 --port 8081 --alias {TRANSLATE_MODEL_ALIAS} --ctx-size 32768 --n-gpu-layers 99 --log-disable *> '{tlog}'
 "@ | Set-Content -Encoding UTF8 '{start_t}'
 @"
 `$procs = Get-CimInstance Win32_Process | Where-Object {{ (`$_.Name -like 'llama-server*') -and (`$_.CommandLine -like '*--port 8081*') }}
@@ -333,6 +335,7 @@ demucs:
 
 audio:
   filter: ""
+  upload_format: "auto"
 
 translate:
   remote:
@@ -345,9 +348,9 @@ translate:
     wait_seconds: 90
     stop_on_exit: false
   model:
-    repo: "tencent/HY-MT1.5-7B-GGUF"
+    repo: "{TRANSLATE_MODEL_REPO}"
     file: "{TRANSLATE_MODEL_FILE}"
-    alias: "hy-mt1.5-7b"
+    alias: "{TRANSLATE_MODEL_ALIAS}"
   server:
     auto_start: true
     host: "127.0.0.1"
@@ -377,8 +380,8 @@ translate:
     prev_context_lines: 12
     next_context_lines: 6
   generation:
-    temperature: 0.2
-    top_p: 0.9
+    temperature: 0.3
+    top_p: 0.8
     top_k: 20
     repeat_penalty: 1.05
 

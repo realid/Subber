@@ -9,10 +9,13 @@
 subber movie.mp4
 
 # 只听译
-DO_TRANSLATE=0 subber movie.wav
+subber --stage transcribe movie.wav
 
 # 只翻译已有字幕
-subber movie.ja.srt
+subber --stage translate movie.ja.srt
+
+# 只做人声分离，输出 movie.vocals.wav
+subber --stage demucs movie.wav
 
 # 指定输出前缀
 subber movie.mp4 ./out/movie
@@ -41,6 +44,19 @@ CLI 输出默认最大宽度为 `110` 列，可用 `SUBBER_UI_MAX_WIDTH=100` 调
 
 Demucs 可用 `--demucs off|fast|best|custom` 或 `DEMUCS_MODE=off|fast|best|custom` 覆盖。
 
+音频上传可用 `audio.upload_format` 或 `AUDIO_UPLOAD_FORMAT` 控制：
+
+- `auto`: 默认值。启用 Demucs 时上传 48k stereo FLAC，远端再解码成 WAV；关闭 Demucs 时保持 16k mono WAV。
+- `wav`: 保持旧行为，上传 WAV。
+- `flac`: 准备音频时优先上传 FLAC。
+
+阶段可用 `--stage auto|demucs|transcribe|translate` 拆开评估：
+
+- `auto`: 默认全流程。视频输入执行提取音频、听译、翻译；音频输入执行听译、翻译；SRT 输入只翻译。
+- `demucs`: 只做人声分离，必须启用 Demucs，输出 `<prefix>.vocals.wav`。
+- `transcribe`: 只做听译，自动关闭 Demucs；如输入 `<name>.vocals.wav`，会按人声分离后的 VAD profile 听译。
+- `translate`: 只翻译已有 `.srt` / `.ja.srt`。
+
 VAD 可用 `whisper.quality.profile` 自动选择参数：
 
 - `auto`: 未启用 Demucs 用 `normal`，启用 Demucs 用 `demucs`
@@ -53,11 +69,11 @@ VAD 可用 `whisper.quality.profile` 自动选择参数：
 
 长音频默认启用听译分段，避免整段 Whisper 在后半段上下文漂移。配置在 `whisper.segmentation`：
 
-- `segment_seconds`: 目标段长，默认 `1200` 秒。
+- `segment_seconds`: 目标段长，默认 `900` 秒。
 - `search_window_seconds`: 在目标切点前后寻找静音，默认 `60` 秒。
 - `min_silence_ms`: 最短静音，默认 `700` ms。
 - `silence_threshold_db`: 静音阈值，默认 `-40` dB。
-- `overlap_seconds`: 分段重叠，默认 `20` 秒。
+- `overlap_seconds`: 分段重叠，默认 `30` 秒。
 
 切点会优先落在静音中点；找不到静音才按目标时间硬切。每段独立调用 Whisper，输出时间轴会按段起点合并。
 

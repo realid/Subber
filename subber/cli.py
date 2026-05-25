@@ -88,7 +88,7 @@ def _summary_table(rows: list[tuple[str, str]]) -> None:
         _console.print(table)
     else:
         for key, val in rows:
-            print(f"  {key}{val}")
+            print(f"  {key}: {val}")
 
 
 def _info(msg: str) -> None:
@@ -233,6 +233,13 @@ def _default_prefix(path: Path) -> str:
     return str(path.with_suffix(""))
 
 
+def _vocals_output_path(ja_srt_path: str) -> Path:
+    ja_srt = Path(ja_srt_path)
+    if ja_srt.name.endswith(".ja.srt"):
+        return ja_srt.with_name(f"{ja_srt.name[:-7]}.vocals.wav")
+    return ja_srt.with_suffix(".vocals.wav")
+
+
 def _srt_has_captions(path: Path) -> bool:
     if not path.exists() or path.stat().st_size == 0:
         return False
@@ -242,32 +249,58 @@ def _srt_has_captions(path: Path) -> bool:
 
 # ── audio extraction ───────────────────────────────────────────────
 
-def _extract_audio(input_path: str, wav_path: str, cfg: Config) -> None:
+def _upload_format(cfg: Config) -> str:
+    value = str(cfg.audio.upload_format or "auto").strip().lower()
+    if value == "auto":
+        return "flac" if (cfg.demucs.enable and cfg.whisper.remote.prefer) else "wav"
+    if value in {"flac", "wav"}:
+        return value
+    return "wav"
+
+
+def _prepare_audio(input_path: str, prefix: str, cfg: Config) -> str:
     lower = Path(input_path).suffix.lower()
-    if lower == ".wav":
+    upload_format = _upload_format(cfg)
+    demucs_enabled = cfg.demucs.enable and cfg.whisper.remote.prefer
+
+    if lower == ".wav" and not demucs_enabled:
         _step("准备 WAV 音频")
         _ok(f"直接使用输入 WAV: {input_path}")
-        return
+        return input_path
 
-    demucs_enabled = cfg.demucs.enable and cfg.whisper.remote.prefer
     if demucs_enabled:
+        if upload_format == "flac":
+            upload_path = f"{prefix}.flac"
+            _step("提取高质量 FLAC")
+            ffmpeg_args: list[str] = []
+            if cfg.audio.filter:
+                ffmpeg_args += ["-af", cfg.audio.filter]
+            _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-stats", "-y", "-nostdin",
+                  "-i", input_path, "-vn", *ffmpeg_args,
+                  "-ar", "48000", "-ac", "2", "-c:a", "flac", upload_path])
+            _ok("高质量音频提取完成")
+            return upload_path
+        upload_path = f"{prefix}.wav"
         _step("提取高质量 WAV")
         ffmpeg_args: list[str] = []
         if cfg.audio.filter:
             ffmpeg_args += ["-af", cfg.audio.filter]
         _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-stats", "-y", "-nostdin",
               "-i", input_path, "-vn", *ffmpeg_args,
-              "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", wav_path])
+              "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", upload_path])
         _ok("高质量音频提取完成")
-    else:
-        _step("提取 16k mono WAV")
-        ffmpeg_args = []
-        if cfg.audio.filter:
-            ffmpeg_args += ["-af", cfg.audio.filter]
-        _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-stats", "-y", "-nostdin",
-              "-i", input_path, "-vn", *ffmpeg_args,
-              "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav_path])
-        _ok("音频提取完成")
+        return upload_path
+
+    upload_path = f"{prefix}.wav"
+    _step("提取 16k mono WAV")
+    ffmpeg_args = []
+    if cfg.audio.filter:
+        ffmpeg_args += ["-af", cfg.audio.filter]
+    _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-stats", "-y", "-nostdin",
+          "-i", input_path, "-vn", *ffmpeg_args,
+          "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", upload_path])
+    _ok("音频提取完成")
+    return upload_path
 
 
 # ── service health ─────────────────────────────────────────────────
@@ -307,16 +340,19 @@ def _translate_ready(cfg: Config) -> str | None:
 
 # ── whisper ────────────────────────────────────────────────────────
 
-def _run_remote_whisper(wav_path: str, ja_srt_path: str, cfg: Config, api_url: str) -> None:
+def _run_remote_whisper(
+    wav_path: str,
+    ja_srt_path: str,
+    cfg: Config,
+    api_url: str,
+    *,
+    job_mode: str = "transcribe",
+) -> None:
     client_script = _script_dir / "subber" / "remote_whisper_client.py"
     wq = cfg.whisper.quality
     sg = cfg.whisper.segmentation
     dc = cfg.demucs
-    ja_srt = Path(ja_srt_path)
-    if ja_srt.name.endswith(".ja.srt"):
-        audio_output = ja_srt.with_name(f"{ja_srt.name[:-7]}.vocals.wav")
-    else:
-        audio_output = ja_srt.with_suffix(".vocals.wav")
+    audio_output = _vocals_output_path(ja_srt_path)
     args: list[str] = [
         _python_bin(), str(client_script), api_url,
         wav_path, ja_srt_path,
@@ -340,6 +376,7 @@ def _run_remote_whisper(wav_path: str, ja_srt_path: str, cfg: Config, api_url: s
         "--demucs-overlap", str(dc.overlap),
         "--download-audio", "1" if dc.enable else "0",
         "--audio-output", str(audio_output),
+        "--job-mode", job_mode,
         "--whisper-extra-args", cfg.whisper.extra_args,
     ]
     _run(args)
@@ -470,6 +507,12 @@ def main() -> int:
         default=None,
         help="Voice separation mode: off, fast, best, or custom config.",
     )
+    parser.add_argument(
+        "--stage",
+        choices=["auto", "demucs", "transcribe", "translate"],
+        default="auto",
+        help="Run only one pipeline stage: demucs, transcribe, translate, or auto.",
+    )
     args = parser.parse_args()
 
     if not args.input:
@@ -488,36 +531,69 @@ def main() -> int:
         prefix = _default_prefix(p)
 
     kind = _detect_input(input_path)
-    do_transcribe = True
+    do_transcribe = kind != "srt"
     do_translate = os.getenv("DO_TRANSLATE", "1") != "0"
+    do_demucs_only = args.stage == "demucs"
+    if args.stage == "transcribe":
+        do_transcribe = True
+        do_translate = False
+        cfg.demucs.mode = "off"
+        cfg.demucs.enable = False
+        resolve_whisper_quality(cfg)
+    elif args.stage == "translate":
+        do_transcribe = False
+        do_translate = True
+    elif args.stage == "demucs":
+        do_transcribe = True
+        do_translate = False
+        if cfg.demucs.enable is False:
+            _fail("--stage demucs 需要启用 Demucs；请不要同时使用 --demucs off。")
+            return 1
     vocals_input = kind == "audio" and _is_vocals_wav(p)
 
     if kind == "srt":
+        if args.stage in {"demucs", "transcribe"}:
+            _fail(f"{kind} 输入不支持 --stage {args.stage}")
+            return 1
         do_transcribe = False
     elif kind is None:
         _fail(f"不支持的输入类型: {input_path}")
         _fail("支持: 视频 mp4/mov/mkv/avi/webm/ts，音频 wav/mp3/m4a/aac/flac/ogg/opus/wma，字幕 srt。")
         return 1
 
+    if args.stage == "translate" and kind != "srt":
+        ja_candidate = Path(input_path)
+        if ja_candidate.suffix.lower() != ".srt":
+            _fail("--stage translate 需要输入 .srt 或 .ja.srt 文件。")
+            return 1
+
     if not p.exists():
         _fail(f"输入文件不存在: {input_path}")
         return 1
 
     if vocals_input:
+        if do_demucs_only:
+            _fail(".vocals.wav 已经是人声文件，不需要 --stage demucs。")
+            return 1
         cfg.demucs.mode = "off"
         cfg.demucs.enable = False
+        if str(cfg.whisper.quality.profile).strip().lower() == "auto":
+            cfg.whisper.quality.profile = "demucs"
         resolve_whisper_quality(cfg)
 
     if do_transcribe:
         _require_cmd("ffmpeg")
 
-    wav_path = f"{prefix}.wav"
+    audio_path = f"{prefix}.wav"
     ja_srt = input_path if kind == "srt" else f"{prefix}.ja.srt"
     zh_srt = f"{prefix}.zh.srt"
 
     _banner()
 
-    mode = "听译+翻译" if (do_transcribe and do_translate) else ("只听译" if do_transcribe else "只翻译")
+    if do_demucs_only:
+        mode = "只做人声分离"
+    else:
+        mode = "听译+翻译" if (do_transcribe and do_translate) else ("只听译" if do_transcribe else "只翻译")
     demucs_info = f", Demucs {cfg.demucs.mode}" if (do_transcribe and cfg.demucs.enable) else ", Demucs off"
     _info(f"输入: {Path(input_path).name}  [{kind}, {mode}{demucs_info}]")
     _info(f"听译: {cfg.whisper.remote.host}:{cfg.whisper.remote.port}  |  "
@@ -541,19 +617,25 @@ def main() -> int:
 
     # ── transcribe ──
     if do_transcribe:
-        if p.suffix.lower() == ".wav":
-            wav_path = input_path
+        if p.suffix.lower() == ".wav" and (not cfg.demucs.enable or vocals_input):
+            audio_path = input_path
         else:
-            _extract_audio(input_path, wav_path, cfg)
+            audio_path = _prepare_audio(input_path, prefix, cfg)
 
-        _step("识别字幕")
+        _step("人声分离" if do_demucs_only else "识别字幕")
         t0 = time.monotonic()
 
         if cfg.whisper.remote.prefer:
             url = _whisper_ready(cfg)
             if url:
                 _ok(f"听译服务已就绪: {url}")
-                _run_remote_whisper(wav_path, ja_srt, cfg, url)
+                _run_remote_whisper(
+                    audio_path,
+                    ja_srt,
+                    cfg,
+                    url,
+                    job_mode="demucs" if do_demucs_only else "transcribe",
+                )
             elif cfg.whisper.remote.require:
                 _fail(
                     f"听译服务不可达: http://{cfg.whisper.remote.host}:{cfg.whisper.remote.port}\n"
@@ -562,9 +644,12 @@ def main() -> int:
                 return 1
             else:
                 _warn("远程听译不可达，回退本地。")
-                _run_local_whisper(wav_path, ja_srt, cfg)
+                _run_local_whisper(audio_path, ja_srt, cfg)
         else:
-            _run_local_whisper(wav_path, ja_srt, cfg)
+            if do_demucs_only:
+                _fail("--stage demucs 需要远程听译服务。")
+                return 1
+            _run_local_whisper(audio_path, ja_srt, cfg)
 
         _step_done(time.monotonic() - t0)
 
@@ -590,7 +675,10 @@ def main() -> int:
     _ok(f"完成 · 总耗时 {_format_duration(total_elapsed)}")
 
     rows = []
-    if do_transcribe and Path(ja_srt).exists():
+    vocals_path = _vocals_output_path(ja_srt)
+    if do_demucs_only and vocals_path.exists():
+        rows.append(("人声分离", vocals_path.name))
+    if do_transcribe and not do_demucs_only and Path(ja_srt).exists():
         content = Path(ja_srt).read_text(encoding="utf-8-sig")
         count = len([l for l in content.splitlines() if "-->" in l])
         rows.append((f"听译 ({count}条)", Path(ja_srt).name))
