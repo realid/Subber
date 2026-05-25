@@ -234,6 +234,7 @@ def translate_batch(
 
     stream = env_bool("TRANSLATE_STREAM", True)
     kwargs: dict = {
+        "model": model,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": prompt},
@@ -248,7 +249,7 @@ def translate_batch(
     }
 
     if stream:
-        return translate_batch_stream(client, model, batch, previous_context, next_context, progress_callback, **kwargs)
+        return translate_batch_stream(client, batch, previous_context, next_context, progress_callback, **kwargs)
     else:
         response = client.chat.completions.create(**kwargs)
         content = response.choices[0].message.content or ""
@@ -257,7 +258,6 @@ def translate_batch(
 
 def translate_batch_stream(
     client: OpenAI,
-    model: str,
     batch: list[dict],
     previous_context: list[dict],
     next_context: list[dict],
@@ -480,7 +480,7 @@ def main():
 
     out_blocks = []
     missing, empty = validate_translation_completeness(translatable, translations)
-    warn_duplicate_translations(items, translations)
+    warn_duplicate_translations(translatable, translations)
     for idx, item in enumerate(items, start=1):
         sid = str(idx)
         zh = translations.get(sid, "")
