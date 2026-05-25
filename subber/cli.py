@@ -59,14 +59,18 @@ def _banner() -> None:
     print()
 
 
-def _step(msg: str) -> None:
+def _step(msg: str, *, number: int | None = None) -> None:
     global _step_index
-    _step_index += 1
+    if number is None:
+        _step_index += 1
+        number = _step_index
+    else:
+        _step_index = max(_step_index, number)
     if _console is not None and Rule is not None:
-        _console.print(Rule(f"[bold blue]{_step_index}. {msg}[/bold blue]"))
+        _console.print(Rule(f"[bold blue]{number}. {msg}[/bold blue]"))
     else:
         print()
-        _print(f"[bold blue][{_step_index}] {msg}[/bold blue]")
+        _print(f"[bold blue][{number}] {msg}[/bold blue]")
 
 
 def _step_done(elapsed: float | None = None) -> None:
@@ -264,14 +268,13 @@ def _prepare_audio(input_path: str, prefix: str, cfg: Config) -> str:
     demucs_enabled = cfg.demucs.enable and cfg.whisper.remote.prefer
 
     if lower == ".wav" and not demucs_enabled:
-        _step("准备 WAV 音频")
         _ok(f"直接使用输入 WAV: {input_path}")
         return input_path
 
     if demucs_enabled:
         if upload_format == "flac":
             upload_path = f"{prefix}.flac"
-            _step("提取高质量 FLAC")
+            _info(f"本地提取: 48k stereo FLAC -> {Path(upload_path).name}")
             ffmpeg_args: list[str] = []
             if cfg.audio.filter:
                 ffmpeg_args += ["-af", cfg.audio.filter]
@@ -281,7 +284,7 @@ def _prepare_audio(input_path: str, prefix: str, cfg: Config) -> str:
             _ok("高质量音频提取完成")
             return upload_path
         upload_path = f"{prefix}.wav"
-        _step("提取高质量 WAV")
+        _info(f"本地提取: 48k stereo WAV -> {Path(upload_path).name}")
         ffmpeg_args: list[str] = []
         if cfg.audio.filter:
             ffmpeg_args += ["-af", cfg.audio.filter]
@@ -292,7 +295,7 @@ def _prepare_audio(input_path: str, prefix: str, cfg: Config) -> str:
         return upload_path
 
     upload_path = f"{prefix}.wav"
-    _step("提取 16k mono WAV")
+    _info(f"本地提取: 16k mono WAV -> {Path(upload_path).name}")
     ffmpeg_args = []
     if cfg.audio.filter:
         ffmpeg_args += ["-af", cfg.audio.filter]
@@ -377,13 +380,15 @@ def _run_remote_whisper(
         "--download-audio", "1" if dc.enable else "0",
         "--audio-output", str(audio_output),
         "--job-mode", job_mode,
+        "--ui-demucs-step", "2",
+        "--ui-whisper-step", "3",
         "--whisper-extra-args", cfg.whisper.extra_args,
     ]
     _run(args)
 
 
 def _run_local_whisper(wav_path: str, ja_srt_path: str, cfg: Config) -> None:
-    _step("定位听译模型")
+    _info("定位听译模型")
     _info(f"Whisper: {cfg.whisper.model.repo} / {cfg.whisper.model.file}")
     whisper_model = subprocess.check_output(
         ["hf", "download", cfg.whisper.model.repo, cfg.whisper.model.file, "--quiet"],
@@ -397,7 +402,7 @@ def _run_local_whisper(wav_path: str, ja_srt_path: str, cfg: Config) -> None:
     _ok(f"Whisper 模型: {whisper_model}")
     _ok(f"VAD 模型:     {vad_model}")
 
-    _step("识别字幕")
+    _info("本地 Whisper 听译")
     transcribe_script = _script_dir / "transcribe_srt_chunked.py"
     if not transcribe_script.is_file():
         _fail(f"找不到听译脚本: {transcribe_script}")
@@ -617,13 +622,14 @@ def main() -> int:
 
     # ── transcribe ──
     if do_transcribe:
+        _step("音频预处理与上传", number=1)
+        t0 = time.monotonic()
+        remote_ran = False
         if p.suffix.lower() == ".wav" and (not cfg.demucs.enable or vocals_input):
             audio_path = input_path
+            _ok(f"直接使用输入 WAV: {input_path}")
         else:
             audio_path = _prepare_audio(input_path, prefix, cfg)
-
-        _step("人声分离" if do_demucs_only else "识别字幕")
-        t0 = time.monotonic()
 
         if cfg.whisper.remote.prefer:
             url = _whisper_ready(cfg)
@@ -636,6 +642,7 @@ def main() -> int:
                     url,
                     job_mode="demucs" if do_demucs_only else "transcribe",
                 )
+                remote_ran = True
             elif cfg.whisper.remote.require:
                 _fail(
                     f"听译服务不可达: http://{cfg.whisper.remote.host}:{cfg.whisper.remote.port}\n"
@@ -644,14 +651,21 @@ def main() -> int:
                 return 1
             else:
                 _warn("远程听译不可达，回退本地。")
+                _step_done(time.monotonic() - t0)
+                _step("听译", number=3)
+                t0 = time.monotonic()
                 _run_local_whisper(audio_path, ja_srt, cfg)
         else:
             if do_demucs_only:
                 _fail("--stage demucs 需要远程听译服务。")
                 return 1
+            _step_done(time.monotonic() - t0)
+            _step("听译", number=3)
+            t0 = time.monotonic()
             _run_local_whisper(audio_path, ja_srt, cfg)
 
-        _step_done(time.monotonic() - t0)
+        if not remote_ran:
+            _step_done(time.monotonic() - t0)
 
     # ── translate ──
     if do_translate:
@@ -663,7 +677,7 @@ def main() -> int:
             _fail("请先重新听译；当前字幕不能进入翻译。")
             return 1
 
-        _step("翻译中文字幕")
+        _step("翻译中文字幕", number=4)
         t0 = time.monotonic()
         base_url = _ensure_translate_api(cfg)
         _translate(ja_srt, zh_srt, base_url, cfg)

@@ -146,6 +146,15 @@ def make_upload_progress(console: Console) -> Progress:
     )
 
 
+def print_section(title: str, number: int) -> None:
+    width = ui_width()
+    text = f" {number}. {title} "
+    pad = max(0, width - len(text))
+    left = pad // 2
+    right = pad - left
+    print(f"{'─' * left}{text}{'─' * right}", file=sys.stderr, flush=True)
+
+
 def default_audio_output(output_srt: Path) -> Path:
     name = output_srt.name
     if name.endswith(".ja.srt"):
@@ -258,6 +267,8 @@ def main() -> int:
     parser.add_argument("--download-audio", default=os.getenv("WHISPER_DOWNLOAD_AUDIO", "auto"))
     parser.add_argument("--audio-output", type=Path)
     parser.add_argument("--job-mode", choices=["transcribe", "demucs"], default="transcribe")
+    parser.add_argument("--ui-demucs-step", type=int, default=2)
+    parser.add_argument("--ui-whisper-step", type=int, default=3)
     args = parser.parse_args()
 
     params = {
@@ -401,6 +412,8 @@ def main() -> int:
         stage_progress: TerminalProgress | None = None
         stage_progress_key = ""
         progress_started = False
+        demucs_section_printed = False
+        whisper_section_printed = False
 
         def start_rich_progress() -> None:
             nonlocal progress_started
@@ -443,13 +456,16 @@ def main() -> int:
             return f"{label:<9} {terminal_bar(percent, bar_width)} {percent:>3}%  {elapsed}{suffix}"
 
         def show_demucs(stage: str, percent: int | None) -> None:
-            nonlocal demucs_header_printed, demucs_current_index, demucs_current_started, demucs_current_percent, demucs_last_plain_bucket
+            nonlocal demucs_header_printed, demucs_current_index, demucs_current_started, demucs_current_percent, demucs_last_plain_bucket, demucs_section_printed
             index = demucs_stage_index(stage)
             if index is None:
                 return
             index = min(index, max(0, demucs_total - 1))
             pct = max(0, min(100, int(percent or 0)))
             stop_rich_progress()
+            if not demucs_section_printed:
+                print_section("人声分离", args.ui_demucs_step)
+                demucs_section_printed = True
             if not demucs_header_printed:
                 print(f"人声分离 {args.demucs_model}", file=sys.stderr, flush=True)
                 demucs_header_printed = True
@@ -473,7 +489,7 @@ def main() -> int:
                     demucs_last_plain_bucket = bucket
 
         def show_state(state: dict[str, object]) -> str:
-            nonlocal task_id, last_plain_progress, last_plain_heartbeat, stage_progress, stage_progress_key
+            nonlocal task_id, last_plain_progress, last_plain_heartbeat, stage_progress, stage_progress_key, whisper_section_printed
             status = str(state["state"])
             stage = str(state.get("stage") or status)
             raw_percent = state.get("percent")
@@ -486,7 +502,13 @@ def main() -> int:
                 show_demucs(stage, percent)
                 return status
             finish_demucs_line(done=True)
-            description = stage_description(stage)
+            if stage == "normalizing" and demucs_total > 0 and not demucs_section_printed:
+                description = "远端音频准备"
+            else:
+                description = stage_description(stage)
+            if stage in {"loading", "vad", "transcribing"} and not whisper_section_printed:
+                print_section("听译", args.ui_whisper_step)
+                whisper_section_printed = True
             if progress is not None:
                 start_rich_progress()
                 if task_id is None:
