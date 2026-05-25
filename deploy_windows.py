@@ -338,6 +338,12 @@ audio:
   upload_format: "auto"
 
 translate:
+  api:
+    base_url: "http://{host}:8081/v1"
+    model: "{TRANSLATE_MODEL_ALIAS}"
+    api_key: "test"
+    stream: true
+    ctx: 32768
   remote:
     host: "{host}"
     port: 8081
@@ -368,7 +374,7 @@ translate:
     max_batch_size: 80
     retry_batch_size: 24
     max_tokens: "auto"
-    max_output_tokens: 8192
+    max_output_tokens: 24576
     min_output_tokens: 1024
     stream: true
     prompt_overhead_tokens: 360

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
 
@@ -141,9 +142,18 @@ def _whisper_ready(cfg: Config) -> str | None:
         time.sleep(2)
 
 
+def _translate_api_base_url(cfg: Config) -> str:
+    return cfg.translate.api.base_url.rstrip("/")
+
+
+def _translate_api_host(cfg: Config) -> str:
+    parsed = urlparse(_translate_api_base_url(cfg))
+    return parsed.hostname or cfg.translate.remote.host
+
+
 def _translate_ready(cfg: Config) -> str | None:
     """Check if remote translate API is reachable. Returns API URL or None."""
-    url = f"http://{cfg.translate.remote.host}:{cfg.translate.remote.port}/v1"
+    url = _translate_api_base_url(cfg)
     try:
         resp = _http_get(f"{url}/models")
         if resp.status_code == 200:
@@ -250,16 +260,15 @@ def _run_local_whisper(wav_path: str, ja_srt_path: str, cfg: Config) -> None:
 
 def _ensure_translate_api(cfg: Config) -> str:
     """Find a working translate API. Returns its base URL."""
-    host = cfg.translate.remote.host
-    port = cfg.translate.remote.port
+    api_url = _translate_api_base_url(cfg)
+    host = _translate_api_host(cfg)
 
-    remote_url = f"http://{host}:{port}/v1"
     if _translate_ready(cfg):
-        _ok(f"翻译服务已就绪: {remote_url}")
-        return remote_url
+        _ok(f"翻译服务已就绪: {api_url}")
+        return api_url
 
     _fail(
-        f"翻译服务不可达: {remote_url}\n"
+        f"翻译服务不可达: {api_url}\n"
         f"  请先在 {host} 上运行部署脚本:\n"
         f"    python3 deploy_windows.py {host}\n"
         f"  或设置 TRANSLATE_REQUIRE_REMOTE=0 使用本地翻译"
@@ -275,8 +284,8 @@ def _translate(ja_srt: str, zh_srt: str, base_url: str, cfg: Config) -> None:
 
     env = os.environ.copy()
     env["OPENAI_BASE_URL"] = base_url
-    env.setdefault("OPENAI_API_KEY", "test")
-    env.setdefault("OPENAI_MODEL", cfg.translate.model.alias)
+    env.setdefault("OPENAI_API_KEY", cfg.translate.api.api_key)
+    env.setdefault("OPENAI_MODEL", cfg.translate.api.model)
 
     # Export translate config as env vars
     tb = cfg.translate.batch
@@ -293,8 +302,8 @@ def _translate(ja_srt: str, zh_srt: str, base_url: str, cfg: Config) -> None:
         ("TRANSLATE_MAX_TOKENS", str(tb.max_tokens)),
         ("TRANSLATE_MAX_OUTPUT_TOKENS", str(tb.max_output_tokens)),
         ("TRANSLATE_MIN_OUTPUT_TOKENS", str(tb.min_output_tokens)),
-        ("TRANSLATE_STREAM", "1" if tb.stream else "0"),
-        ("TRANSLATE_SERVER_CTX", str(cfg.translate.server.ctx)),
+        ("TRANSLATE_STREAM", "1" if cfg.translate.api.stream else "0"),
+        ("TRANSLATE_SERVER_CTX", str(cfg.translate.api.ctx)),
         ("TRANSLATE_DIALOGUE_GAP_SECONDS", str(td.gap_seconds)),
         ("TRANSLATE_HARD_GAP_SECONDS", str(td.hard_gap_seconds)),
         ("TRANSLATE_PREV_CONTEXT_LINES", str(td.prev_context_lines)),
@@ -305,7 +314,7 @@ def _translate(ja_srt: str, zh_srt: str, base_url: str, cfg: Config) -> None:
         ("TRANSLATE_REPEAT_PENALTY", str(tg.repeat_penalty)),
     ]:
         env.setdefault(k, v)
-    env["NO_PROXY"] = f"localhost,127.0.0.1,{cfg.translate.remote.host}"
+    env["NO_PROXY"] = f"localhost,127.0.0.1,{_translate_api_host(cfg)}"
 
     _run([_python_bin(), str(translate_script), ja_srt, zh_srt], env=env)
 
@@ -414,7 +423,7 @@ def main() -> int:
     demucs_info = f", Demucs {cfg.demucs.mode}" if (do_transcribe and cfg.demucs.enable) else ", Demucs off"
     _info(f"输入: {Path(input_path).name}  [{kind}, {mode}{demucs_info}]")
     _info(f"听译: {cfg.whisper.remote.host}:{cfg.whisper.remote.port}  |  "
-          f"翻译: {cfg.translate.remote.host}:{cfg.translate.remote.port}  |  "
+          f"翻译: {_translate_api_base_url(cfg)} ({cfg.translate.api.model})  |  "
           f"模型: {cfg.whisper.model.file}")
     if do_transcribe:
         _info(f"人声分离: {_demucs_label(cfg)}")

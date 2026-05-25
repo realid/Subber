@@ -170,6 +170,12 @@ audio:
   filter: ""
   upload_format: "auto"
 translate:
+  api:
+    base_url: "http://{host}:8081/v1"
+    model: "{TRANSLATE_MODEL_ALIAS}"
+    api_key: "test"
+    stream: true
+    ctx: 32768
   remote:
     host: "{host}"
     port: 8081
@@ -182,7 +188,7 @@ translate:
     host: "127.0.0.1"; port: 8081; ctx: 32768; gpu_layers: "auto"; log: "./translate_server.log"
   batch:
     full_text_first: false; sentence_split: true; target_tokens: 8000; input_token_budget: 22528; context_reserve_tokens: 2048; max_batch_size: 80; retry_batch_size: 24
-    max_tokens: "auto"; max_output_tokens: 8192; min_output_tokens: 1024; stream: true
+    max_tokens: "auto"; max_output_tokens: 24576; min_output_tokens: 1024; stream: true
   dialogue:
     gap_seconds: 2.0; hard_gap_seconds: 6.0; prev_context_lines: 12; next_context_lines: 6
   generation:

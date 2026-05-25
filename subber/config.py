@@ -153,6 +153,15 @@ class AudioConfig:
 
 
 @dataclass
+class TranslateApi:
+    base_url: str = "http://192.168.1.6:8081/v1"
+    model: str = "sakura-galtransl-14b"
+    api_key: str = "test"
+    stream: bool = True
+    ctx: int = 32768
+
+
+@dataclass
 class TranslateRemote:
     host: str = "192.168.1.6"
     port: int = 8081
@@ -218,6 +227,7 @@ class TranslateGeneration:
 
 @dataclass
 class TranslateConfig:
+    api: TranslateApi = field(default_factory=TranslateApi)
     remote: TranslateRemote = field(default_factory=TranslateRemote)
     model: TranslateModel = field(default_factory=TranslateModel)
     server: TranslateServer = field(default_factory=TranslateServer)
@@ -406,18 +416,33 @@ def _merge_audio(yaml_section: dict | None) -> AudioConfig:
 
 
 def _merge_translate(yaml_section: dict | None) -> TranslateConfig:
-    if not yaml_section:
-        return TranslateConfig()
+    yaml_section = yaml_section or {}
+    api = yaml_section.get("api") or {}
     remote = yaml_section.get("remote") or {}
     model = yaml_section.get("model") or {}
     server = yaml_section.get("server") or {}
     batch = yaml_section.get("batch") or {}
     dialogue = yaml_section.get("dialogue") or {}
     generation = yaml_section.get("generation") or {}
+    remote_host = _env_str("TRANSLATE_REMOTE_HOST", remote.get("host", "192.168.1.6"))
+    remote_port = _env_int("TRANSLATE_REMOTE_PORT", remote.get("port", 8081))
+    model_alias = _env_str("OPENAI_MODEL", model.get("alias", "sakura-galtransl-14b"))
+    batch_stream = _env_bool("TRANSLATE_STREAM", batch.get("stream", True))
+    server_ctx = _env_int("TRANSLATE_SERVER_CTX", server.get("ctx", 32768))
     return TranslateConfig(
+        api=TranslateApi(
+            base_url=_env_str(
+                "TRANSLATE_API_BASE_URL",
+                _env_str("OPENAI_BASE_URL", api.get("base_url", f"http://{remote_host}:{remote_port}/v1")),
+            ).rstrip("/"),
+            model=_env_str("TRANSLATE_API_MODEL", api.get("model", model_alias)),
+            api_key=_env_str("TRANSLATE_API_KEY", _env_str("OPENAI_API_KEY", api.get("api_key", "test"))),
+            stream=_env_bool("TRANSLATE_API_STREAM", api.get("stream", batch_stream)),
+            ctx=_env_int("TRANSLATE_API_CTX", api.get("ctx", server_ctx)),
+        ),
         remote=TranslateRemote(
-            host=_env_str("TRANSLATE_REMOTE_HOST", remote.get("host", "192.168.1.6")),
-            port=_env_int("TRANSLATE_REMOTE_PORT", remote.get("port", 8081)),
+            host=remote_host,
+            port=remote_port,
             user=_env_str("TRANSLATE_REMOTE_USER", remote.get("user", "lidan")),
             tunnel_port=_env_int("TRANSLATE_REMOTE_TUNNEL_PORT", remote.get("tunnel_port", 18081)),
             prefer=_env_bool("TRANSLATE_REMOTE_PREFER", remote.get("prefer", True)),
@@ -428,13 +453,13 @@ def _merge_translate(yaml_section: dict | None) -> TranslateConfig:
         model=TranslateModel(
             repo=_env_str("TRANSLATE_MODEL_REPO", model.get("repo", "SakuraLLM/Sakura-GalTransl-14B-v3.8")),
             file=_env_str("TRANSLATE_MODEL_FILE", model.get("file", "Sakura-Galtransl-14B-v3.8-Q4_K_M.gguf")),
-            alias=_env_str("OPENAI_MODEL", model.get("alias", "sakura-galtransl-14b")),
+            alias=model_alias,
         ),
         server=TranslateServer(
             auto_start=_env_bool("TRANSLATE_AUTO_START", server.get("auto_start", True)),
             host=_env_str("TRANSLATE_SERVER_HOST", server.get("host", "127.0.0.1")),
             port=_env_int("TRANSLATE_SERVER_PORT", server.get("port", 8081)),
-            ctx=_env_int("TRANSLATE_SERVER_CTX", server.get("ctx", 32768)),
+            ctx=server_ctx,
             gpu_layers=_env_str("TRANSLATE_SERVER_GPU_LAYERS", str(server.get("gpu_layers", "auto"))),
             wait_seconds=_env_int("TRANSLATE_SERVER_WAIT_SECONDS", server.get("wait_seconds", 180)),
             log=_env_str("TRANSLATE_SERVER_LOG", server.get("log", "./translate_server.log")),
@@ -450,7 +475,7 @@ def _merge_translate(yaml_section: dict | None) -> TranslateConfig:
             max_tokens=_env_str("TRANSLATE_MAX_TOKENS", str(batch.get("max_tokens", "auto"))),
             max_output_tokens=_env_int("TRANSLATE_MAX_OUTPUT_TOKENS", batch.get("max_output_tokens", 24576)),
             min_output_tokens=_env_int("TRANSLATE_MIN_OUTPUT_TOKENS", batch.get("min_output_tokens", 1024)),
-            stream=_env_bool("TRANSLATE_STREAM", batch.get("stream", True)),
+            stream=batch_stream,
             prompt_overhead_tokens=_env_int("TRANSLATE_PROMPT_OVERHEAD_TOKENS", batch.get("prompt_overhead_tokens", 360)),
             partial_retry_ratio=_env_float("TRANSLATE_PARTIAL_RETRY_RATIO", batch.get("partial_retry_ratio", 0.10)),
             partial_retry_min_missing=_env_int("TRANSLATE_PARTIAL_RETRY_MIN_MISSING", batch.get("partial_retry_min_missing", 8)),

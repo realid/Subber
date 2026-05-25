@@ -59,6 +59,14 @@ audio:
   upload_format: "auto"
 
 translate:
+  # OpenAI-compatible Chat Completions provider used by the client.
+  api:
+    base_url: "http://192.168.1.6:8081/v1"
+    model: "sakura-galtransl-14b"
+    api_key: "test"
+    stream: true
+    ctx: 32768
+  # Deployment metadata kept for the bundled llama.cpp service scripts.
   remote:
     host: "192.168.1.6"
     port: 8081
@@ -69,9 +77,9 @@ translate:
     wait_seconds: 90
     stop_on_exit: false
   model:
-    repo: "tencent/HY-MT1.5-7B-GGUF"
-    file: "HY-MT1.5-7B-Q8_0.gguf"
-    alias: "hy-mt1.5-7b"
+    repo: "SakuraLLM/Sakura-GalTransl-14B-v3.8"
+    file: "Sakura-Galtransl-14B-v3.8-Q4_K_M.gguf"
+    alias: "sakura-galtransl-14b"
   server:
     auto_start: true
     host: "127.0.0.1"
@@ -89,7 +97,7 @@ translate:
     max_batch_size: 80
     retry_batch_size: 24
     max_tokens: "auto"
-    max_output_tokens: 8192
+    max_output_tokens: 24576
     min_output_tokens: 1024
     stream: true
     prompt_overhead_tokens: 360
@@ -101,8 +109,8 @@ translate:
     prev_context_lines: 12
     next_context_lines: 6
   generation:
-    temperature: 0.2
-    top_p: 0.9
+    temperature: 0.3
+    top_p: 0.8
     top_k: 20
     repeat_penalty: 1.05
 

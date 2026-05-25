@@ -50,6 +50,20 @@ Demucs 可用 `--demucs off|fast|best|custom` 或 `DEMUCS_MODE=off|fast|best|cus
 - `wav`: 保持旧行为，上传 WAV。
 - `flac`: 准备音频时优先上传 FLAC。
 
+翻译服务按 OpenAI-compatible Chat Completions provider 接入，客户端优先读取 `translate.api`：
+
+```yaml
+translate:
+  api:
+    base_url: "http://192.168.1.6:8081/v1"
+    model: "sakura-galtransl-14b"
+    api_key: "test"
+    stream: true
+    ctx: 32768
+```
+
+只要服务提供 `/v1/models` 和 `/v1/chat/completions`，后端可以是 llama.cpp、vLLM、SGLang 或其他兼容实现。旧的 `translate.remote/model/server` 仍保留给部署脚本和兼容配置使用。
+
 阶段可用 `--stage auto|demucs|transcribe|translate` 拆开评估：
 
 - `auto`: 默认全流程。视频输入执行提取音频、听译、翻译；音频输入执行听译、翻译；SRT 输入只翻译。
