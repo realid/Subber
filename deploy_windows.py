@@ -403,7 +403,7 @@ def main():
     print()
 
     # Preflight
-    print("[0/7] 环境检查")
+    print("[0/8] 环境检查")
     try:
         _ssh(ssh_target, "echo OK")
         info("SSH 连接成功")
@@ -412,7 +412,7 @@ def main():
     preflight(ssh_target)
 
     # 1. Disk
-    print("[1/7] 选择安装磁盘")
+    print("[1/8] 选择安装磁盘")
     root = detect_root(ssh_target)
 
     # 2. Whisper
@@ -433,11 +433,22 @@ def main():
     register_tasks(ssh_target, root)
 
     # 6. Config
-    print("\n[6/7] 更新 config.yaml")
+    print("\n[6/8] 更新 config.yaml")
     update_config(ssh_target.split("@")[-1], root)
 
-    # 7. Start services
-    print("\n[7/7] 启动服务")
+    # 7. Firewall
+    print("\n[7/8] 配置 Windows 防火墙")
+    for port, name in [(8082, "Kotoba Whisper 8082"), (8081, "Kotoba Translate 8081")]:
+        result = _ps_runcode(ssh_target, f"""$rule = Get-NetFirewallRule -DisplayName '{name}' -ErrorAction SilentlyContinue
+if ($rule) {{ Write-Output 'exists' }} else {{
+    New-NetFirewallRule -DisplayName '{name}' -Direction Inbound -Protocol TCP -LocalPort {port} -Action Allow | Out-Null
+    Write-Output 'created'
+}}""").strip()
+        if "exists" in result: ok(f"防火墙规则: {name}")
+        else: ok(f"防火墙规则已创建: {name}")
+
+    # 8. Start services
+    print("\n[8/8] 启动服务")
     _ps_runcode(ssh_target, "schtasks /run /tn KotobaWhisper; schtasks /run /tn KotobaTranslate; Write-Output 'OK'")
     ok("服务已启动")
 
