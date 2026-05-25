@@ -11,115 +11,27 @@ from pathlib import Path
 
 import httpx
 
-try:
-    from rich.console import Console
-    from rich.panel import Panel
-    from rich.table import Table
-    from rich.rule import Rule
-    from rich.box import ROUNDED
-except ImportError:
-    Console = None
-    Panel = None
-    Table = None
-    Rule = None
-    ROUNDED = None
-
-from .config import Config, config, load_config, resolve_whisper_quality
-from .ui import ui_width
+from .audio import (
+    default_prefix,
+    detect_input,
+    is_vocals_wav,
+    prepare_audio,
+    srt_has_captions,
+    vocals_output_path,
+)
+from .config import Config, config, resolve_whisper_quality
+from .ui import TerminalUI, format_duration
 
 # ── helpers ────────────────────────────────────────────────────────
 
-_console = Console(width=ui_width()) if Console is not None and sys.stderr.isatty() else None
 _script_dir = Path(__file__).resolve().parent.parent
-_step_index = 0
 
 VERSION = "0.1.0"
-
-
-def _print(markup: str, *, style: str | None = None) -> None:
-    if _console is not None:
-        _console.print(markup, style=style)
-    else:
-        # Strip Rich/ANSI markup for plain terminal
-        import re
-        plain = re.sub(r"\[/?\w+\s*\]", "", markup)
-        plain = re.sub(r"\[/?\w+\]", "", plain)
-        plain = re.sub(r"\[dim\]|\[/dim\]|\[bold\]|\[/bold\]|\[green\]|\[/green\]|\[red\]|\[/red\]|\[yellow\]|\[/yellow\]|\[blue\]|\[/blue\]|\[bold blue\]|\[/bold blue\]", "", plain)
-        print(plain, flush=True)
-
-
-def _banner() -> None:
-    if _console is not None and Panel is not None:
-        title = f"[bold]Subber[/bold] [dim]{VERSION}[/dim]"
-        subtitle = "[dim]多语种视频听译 → 中文字幕[/dim]"
-        _console.print(Panel(f"{title}\n{subtitle}", box=ROUNDED))
-    else:
-        _print(f"[bold]Subber[/bold] [dim]{VERSION}[/dim]")
-        _print("[dim]多语种视频听译 → 中文字幕[/dim]")
-    print()
-
-
-def _step(msg: str, *, number: int | None = None) -> None:
-    global _step_index
-    if number is None:
-        _step_index += 1
-        number = _step_index
-    else:
-        _step_index = max(_step_index, number)
-    if _console is not None and Rule is not None:
-        _console.print(Rule(f"[bold blue]{number}. {msg}[/bold blue]"))
-    else:
-        print()
-        _print(f"[bold blue][{number}] {msg}[/bold blue]")
-
-
-def _step_done(elapsed: float | None = None) -> None:
-    if elapsed is not None:
-        m, s = divmod(int(elapsed), 60)
-        if m:
-            _print(f"[dim]  ↳ {m}分{s}秒[/dim]")
-        else:
-            _print(f"[dim]  ↳ {s}秒[/dim]")
-
-
-def _summary_table(rows: list[tuple[str, str]]) -> None:
-    if _console is not None and Table is not None:
-        table = Table(box=None, show_header=False, padding=(0, 2, 0, 0))
-        table.add_column(style="dim", justify="right")
-        table.add_column(style="")
-        for key, val in rows:
-            table.add_row(key, val)
-        _console.print(table)
-    else:
-        for key, val in rows:
-            print(f"  {key}: {val}")
-
-
-def _info(msg: str) -> None:
-    _print(f"[dim]{msg}[/dim]")
-
-
-def _ok(msg: str) -> None:
-    _print(f"[green]✓ {msg}[/green]")
-
-
-def _warn(msg: str) -> None:
-    _print(f"[yellow]⚠ {msg}[/yellow]")
-
-
-def _fail(msg: str) -> None:
-    _print(f"[red]✗ {msg}[/red]")
-
-
-def _format_duration(seconds: float) -> str:
-    total = int(seconds)
-    h, r = divmod(total, 3600)
-    m, s = divmod(r, 60)
-    if h:
-        return f"{h}时{m}分{s}秒"
-    if m:
-        return f"{m}分{s}秒"
-    return f"{s}秒"
+_ui = TerminalUI(version=VERSION)
+_info = _ui.info
+_ok = _ui.ok
+_warn = _ui.warn
+_fail = _ui.fail
 
 
 def _apply_demucs_mode(cfg: Config, mode: str | None) -> None:
@@ -206,106 +118,6 @@ def _http_get(url: str) -> httpx.Response:
         client.close()
 
 
-# ── input detection ────────────────────────────────────────────────
-
-VIDEO_EXTS = {"mp4", "m4v", "mov", "mkv", "avi", "webm", "ts", "m2ts"}
-AUDIO_EXTS = {"wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "wma"}
-
-
-def _detect_input(path: str) -> str | None:
-    ext = Path(path).suffix.lstrip(".").lower()
-    if ext in VIDEO_EXTS:
-        return "video"
-    if ext in AUDIO_EXTS:
-        return "audio"
-    if ext == "srt":
-        return "srt"
-    return None
-
-
-def _is_vocals_wav(path: Path) -> bool:
-    return path.name.lower().endswith(".vocals.wav")
-
-
-def _default_prefix(path: Path) -> str:
-    name = path.name
-    lower = name.lower()
-    if lower.endswith(".ja.srt"):
-        return str(path.with_suffix("").with_suffix(""))
-    if lower.endswith(".vocals.wav"):
-        return str(path.with_name(name[:-len(".vocals.wav")]))
-    return str(path.with_suffix(""))
-
-
-def _vocals_output_path(ja_srt_path: str) -> Path:
-    ja_srt = Path(ja_srt_path)
-    if ja_srt.name.endswith(".ja.srt"):
-        return ja_srt.with_name(f"{ja_srt.name[:-7]}.vocals.wav")
-    return ja_srt.with_suffix(".vocals.wav")
-
-
-def _srt_has_captions(path: Path) -> bool:
-    if not path.exists() or path.stat().st_size == 0:
-        return False
-    text = path.read_text(encoding="utf-8-sig", errors="replace")
-    return "-->" in text
-
-
-# ── audio extraction ───────────────────────────────────────────────
-
-def _upload_format(cfg: Config) -> str:
-    value = str(cfg.audio.upload_format or "auto").strip().lower()
-    if value == "auto":
-        return "flac" if (cfg.demucs.enable and cfg.whisper.remote.prefer) else "wav"
-    if value in {"flac", "wav"}:
-        return value
-    return "wav"
-
-
-def _prepare_audio(input_path: str, prefix: str, cfg: Config) -> str:
-    lower = Path(input_path).suffix.lower()
-    upload_format = _upload_format(cfg)
-    demucs_enabled = cfg.demucs.enable and cfg.whisper.remote.prefer
-
-    if lower == ".wav" and not demucs_enabled:
-        _ok(f"直接使用输入 WAV: {input_path}")
-        return input_path
-
-    if demucs_enabled:
-        if upload_format == "flac":
-            upload_path = f"{prefix}.flac"
-            _info(f"本地提取: 48k stereo FLAC -> {Path(upload_path).name}")
-            ffmpeg_args: list[str] = []
-            if cfg.audio.filter:
-                ffmpeg_args += ["-af", cfg.audio.filter]
-            _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-stats", "-y", "-nostdin",
-                  "-i", input_path, "-vn", *ffmpeg_args,
-                  "-ar", "48000", "-ac", "2", "-c:a", "flac", upload_path])
-            _ok("高质量音频提取完成")
-            return upload_path
-        upload_path = f"{prefix}.wav"
-        _info(f"本地提取: 48k stereo WAV -> {Path(upload_path).name}")
-        ffmpeg_args: list[str] = []
-        if cfg.audio.filter:
-            ffmpeg_args += ["-af", cfg.audio.filter]
-        _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-stats", "-y", "-nostdin",
-              "-i", input_path, "-vn", *ffmpeg_args,
-              "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", upload_path])
-        _ok("高质量音频提取完成")
-        return upload_path
-
-    upload_path = f"{prefix}.wav"
-    _info(f"本地提取: 16k mono WAV -> {Path(upload_path).name}")
-    ffmpeg_args = []
-    if cfg.audio.filter:
-        ffmpeg_args += ["-af", cfg.audio.filter]
-    _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-stats", "-y", "-nostdin",
-          "-i", input_path, "-vn", *ffmpeg_args,
-          "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", upload_path])
-    _ok("音频提取完成")
-    return upload_path
-
-
 # ── service health ─────────────────────────────────────────────────
 
 def _whisper_ready(cfg: Config) -> str | None:
@@ -355,7 +167,7 @@ def _run_remote_whisper(
     wq = cfg.whisper.quality
     sg = cfg.whisper.segmentation
     dc = cfg.demucs
-    audio_output = _vocals_output_path(ja_srt_path)
+    audio_output = vocals_output_path(ja_srt_path)
     args: list[str] = [
         _python_bin(), str(client_script), api_url,
         wav_path, ja_srt_path,
@@ -533,9 +345,9 @@ def main() -> int:
     if args.prefix:
         prefix = args.prefix
     else:
-        prefix = _default_prefix(p)
+        prefix = default_prefix(p)
 
-    kind = _detect_input(input_path)
+    kind = detect_input(input_path)
     do_transcribe = kind != "srt"
     do_translate = os.getenv("DO_TRANSLATE", "1") != "0"
     do_demucs_only = args.stage == "demucs"
@@ -554,7 +366,7 @@ def main() -> int:
         if cfg.demucs.enable is False:
             _fail("--stage demucs 需要启用 Demucs；请不要同时使用 --demucs off。")
             return 1
-    vocals_input = kind == "audio" and _is_vocals_wav(p)
+    vocals_input = kind == "audio" and is_vocals_wav(p)
 
     if kind == "srt":
         if args.stage in {"demucs", "transcribe"}:
@@ -593,7 +405,7 @@ def main() -> int:
     ja_srt = input_path if kind == "srt" else f"{prefix}.ja.srt"
     zh_srt = f"{prefix}.zh.srt"
 
-    _banner()
+    _ui.banner()
 
     if do_demucs_only:
         mode = "只做人声分离"
@@ -622,14 +434,14 @@ def main() -> int:
 
     # ── transcribe ──
     if do_transcribe:
-        _step("音频预处理与上传", number=1)
+        _ui.step("音频预处理与上传", number=1)
         t0 = time.monotonic()
         remote_ran = False
         if p.suffix.lower() == ".wav" and (not cfg.demucs.enable or vocals_input):
             audio_path = input_path
             _ok(f"直接使用输入 WAV: {input_path}")
         else:
-            audio_path = _prepare_audio(input_path, prefix, cfg)
+            audio_path = prepare_audio(input_path, prefix, cfg, run=_run, info=_info, ok=_ok)
 
         if cfg.whisper.remote.prefer:
             url = _whisper_ready(cfg)
@@ -651,45 +463,45 @@ def main() -> int:
                 return 1
             else:
                 _warn("远程听译不可达，回退本地。")
-                _step_done(time.monotonic() - t0)
-                _step("听译", number=3)
+                _ui.step_done(time.monotonic() - t0)
+                _ui.step("听译", number=3)
                 t0 = time.monotonic()
                 _run_local_whisper(audio_path, ja_srt, cfg)
         else:
             if do_demucs_only:
                 _fail("--stage demucs 需要远程听译服务。")
                 return 1
-            _step_done(time.monotonic() - t0)
-            _step("听译", number=3)
+            _ui.step_done(time.monotonic() - t0)
+            _ui.step("听译", number=3)
             t0 = time.monotonic()
             _run_local_whisper(audio_path, ja_srt, cfg)
 
         if not remote_ran:
-            _step_done(time.monotonic() - t0)
+            _ui.step_done(time.monotonic() - t0)
 
     # ── translate ──
     if do_translate:
         if not Path(ja_srt).exists():
             _fail(f"找不到字幕文件: {ja_srt}")
             return 1
-        if not _srt_has_captions(Path(ja_srt)):
+        if not srt_has_captions(Path(ja_srt)):
             _fail(f"日文字幕为空或没有有效时间轴: {ja_srt}")
             _fail("请先重新听译；当前字幕不能进入翻译。")
             return 1
 
-        _step("翻译中文字幕", number=4)
+        _ui.step("翻译中文字幕", number=4)
         t0 = time.monotonic()
         base_url = _ensure_translate_api(cfg)
         _translate(ja_srt, zh_srt, base_url, cfg)
-        _step_done(time.monotonic() - t0)
+        _ui.step_done(time.monotonic() - t0)
 
     # ── done ──
     total_elapsed = time.monotonic() - t_total_start
     print()
-    _ok(f"完成 · 总耗时 {_format_duration(total_elapsed)}")
+    _ok(f"完成 · 总耗时 {format_duration(total_elapsed)}")
 
     rows = []
-    vocals_path = _vocals_output_path(ja_srt)
+    vocals_path = vocals_output_path(ja_srt)
     if do_demucs_only and vocals_path.exists():
         rows.append(("人声分离", vocals_path.name))
     if do_transcribe and not do_demucs_only and Path(ja_srt).exists():
@@ -699,7 +511,7 @@ def main() -> int:
     if do_translate and Path(zh_srt).exists():
         rows.append(("翻译", Path(zh_srt).name))
     if rows:
-        _summary_table(rows)
+        _ui.summary_table(rows)
 
     return 0
 
