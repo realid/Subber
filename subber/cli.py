@@ -13,8 +13,16 @@ import httpx
 
 try:
     from rich.console import Console
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.rule import Rule
+    from rich.box import ROUNDED
 except ImportError:
     Console = None
+    Panel = None
+    Table = None
+    Rule = None
+    ROUNDED = None
 
 from .config import Config, config, load_config
 
@@ -31,20 +39,33 @@ def _print(markup: str, *, style: str | None = None) -> None:
     if _console is not None:
         _console.print(markup, style=style)
     else:
-        print(markup, flush=True)
+        # Strip Rich/ANSI markup for plain terminal
+        import re
+        plain = re.sub(r"\[/?\w+\s*\]", "", markup)
+        plain = re.sub(r"\[/?\w+\]", "", plain)
+        plain = re.sub(r"\[dim\]|\[/dim\]|\[bold\]|\[/bold\]|\[green\]|\[/green\]|\[red\]|\[/red\]|\[yellow\]|\[/yellow\]|\[blue\]|\[/blue\]|\[bold blue\]|\[/bold blue\]", "", plain)
+        print(plain, flush=True)
 
 
 def _banner() -> None:
-    _print(f"[bold]Subber[/bold] [dim]{VERSION}[/dim]")
-    _print("[dim]多语种视频听译 → 中文字幕[/dim]")
+    if _console is not None and Panel is not None:
+        title = f"[bold]Subber[/bold] [dim]{VERSION}[/dim]"
+        subtitle = "[dim]多语种视频听译 → 中文字幕[/dim]"
+        _console.print(Panel(f"{title}\n{subtitle}", box=ROUNDED))
+    else:
+        _print(f"[bold]Subber[/bold] [dim]{VERSION}[/dim]")
+        _print("[dim]多语种视频听译 → 中文字幕[/dim]")
     print()
 
 
 def _step(msg: str) -> None:
     global _step_index
     _step_index += 1
-    print()
-    _print(f"[bold blue][{_step_index}] {msg}[/bold blue]")
+    if _console is not None and Rule is not None:
+        _console.print(Rule(f"[bold blue]{_step_index}. {msg}[/bold blue]"))
+    else:
+        print()
+        _print(f"[bold blue][{_step_index}] {msg}[/bold blue]")
 
 
 def _step_done(elapsed: float | None = None) -> None:
@@ -54,6 +75,19 @@ def _step_done(elapsed: float | None = None) -> None:
             _print(f"[dim]  ↳ {m}分{s}秒[/dim]")
         else:
             _print(f"[dim]  ↳ {s}秒[/dim]")
+
+
+def _summary_table(rows: list[tuple[str, str]]) -> None:
+    if _console is not None and Table is not None:
+        table = Table(box=None, show_header=False, padding=(0, 2, 0, 0))
+        table.add_column(style="dim", justify="right")
+        table.add_column(style="")
+        for key, val in rows:
+            table.add_row(key, val)
+        _console.print(table)
+    else:
+        for key, val in rows:
+            print(f"  {key}{val}")
 
 
 def _info(msg: str) -> None:
@@ -437,12 +471,16 @@ def main() -> int:
     total_elapsed = time.monotonic() - t_total_start
     print()
     _ok(f"完成 · 总耗时 {_format_duration(total_elapsed)}")
+
+    rows = []
     if do_transcribe and Path(ja_srt).exists():
         content = Path(ja_srt).read_text(encoding="utf-8-sig")
         count = len([l for l in content.splitlines() if "-->" in l])
-        print(f"  字幕:  {Path(ja_srt).name} ({count} 条)")
+        rows.append((f"听译 ({count}条)", Path(ja_srt).name))
     if do_translate and Path(zh_srt).exists():
-        print(f"  翻译:  {Path(zh_srt).name}")
+        rows.append(("翻译", Path(zh_srt).name))
+    if rows:
+        _summary_table(rows)
 
     return 0
 
