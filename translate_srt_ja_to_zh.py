@@ -234,7 +234,6 @@ def translate_batch(
 
     stream = env_bool("TRANSLATE_STREAM", True)
     kwargs: dict = {
-        "model": model,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": prompt},
