@@ -68,6 +68,17 @@ class FilterSubtitlesTest(unittest.TestCase):
 
         self.assertEqual(len(result), 8)
 
+    def test_medium_phrase_runaway_repeats_are_suppressed(self) -> None:
+        repeated = "可愛く見えるよ、さ"
+        subtitles = [
+            Subtitle(start_ms=i * 20_000, end_ms=i * 20_000 + 3000, text=repeated)
+            for i in range(5)
+        ]
+
+        result = filter_subtitles(subtitles, max_seconds=7, duplicate_window_ms=5000)
+
+        self.assertEqual([sub.text for sub in result].count(repeated), 2)
+
     def test_segments_use_nearby_silence_cut_and_overlap(self) -> None:
         args = SimpleNamespace(
             input_wav="input.wav",
