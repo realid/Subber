@@ -9,12 +9,10 @@ try:
     from rich.box import ROUNDED
     from rich.console import Console
     from rich.panel import Panel
-    from rich.rule import Rule
     from rich.table import Table
 except ImportError:
     Console = None
     Panel = None
-    Rule = None
     ROUNDED = None
     Table = None
 
@@ -64,11 +62,8 @@ class TerminalUI:
             number = self.step_index
         else:
             self.step_index = max(self.step_index, number)
-        if self.console is not None and Rule is not None:
-            self.console.print(Rule(f"[bold blue]{number}. {msg}[/bold blue]"))
-        else:
-            print()
-            self.print(f"[bold blue][{number}] {msg}[/bold blue]")
+        print()
+        self.print(f"[dim]{number}. {msg}[/dim]")
 
     def step_done(self, elapsed: float | None = None) -> None:
         if elapsed is None:

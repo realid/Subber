@@ -432,7 +432,6 @@ def transcribe_audio(
     def transcribe_one(input_file: Path, offset_s: float, progress_base: float, progress_span: float) -> tuple[list[_Subtitle], Any]:
         fw_segments, fw_info = model.transcribe(
             str(input_file), language=language, beam_size=8, best_of=8,
-            temperature=[0.0],
             vad_filter=True,
             vad_parameters=vad_parameters,
             word_timestamps=True,

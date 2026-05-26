@@ -85,6 +85,8 @@ class JobTask:
 
 
 _job_queue: queue.Queue[JobTask] = queue.Queue()
+_queue_lock = threading.RLock()
+_pending_tasks: list[JobTask] = []
 _worker_lock = threading.Lock()
 _worker_started = False
 _worker_running: str | None = None
@@ -136,29 +138,71 @@ def safe_audio_ext(value: str) -> str:
 # ── worker queue ──
 
 def queue_snapshot() -> dict[str, object]:
+    with _queue_lock:
+        pending_tasks = list(_pending_tasks)
+    pending_items: list[dict[str, object]] = []
+    for index, task in enumerate(pending_tasks, start=1):
+        with task.mgr.lock:
+            job = task.mgr.jobs.get(task.job_id)
+            if not job:
+                continue
+            pending_items.append({
+                "id": task.job_id,
+                "endpoint": task.prefix,
+                "position": index,
+                "state": job.get("state"),
+                "stage": job.get("stage"),
+                "input": str(task.input_path),
+            })
     return {
-        "pending": _job_queue.qsize(),
+        "pending": len(pending_items),
         "running": _worker_running,
         "worker_started": _worker_started,
+        "items": pending_items,
     }
 
 
 def enqueue_job(task: JobTask) -> None:
+    with _queue_lock:
+        _pending_tasks.append(task)
+        queue_size = len(_pending_tasks)
+        position = queue_size
     with task.mgr.lock:
         job = task.mgr.jobs.get(task.job_id)
         if job:
             job["state"] = "queued"
             job["stage"] = "queued"
             job["percent"] = None
+            job["queue_position"] = position
+            job["queue_size"] = queue_size
     _job_queue.put(task)
     log_event(logging.INFO, "job_enqueued", job_id=task.job_id, prefix=task.prefix,
-              pending=_job_queue.qsize())
+              position=position, pending=queue_size)
+
+
+def _refresh_pending_positions() -> None:
+    with _queue_lock:
+        pending_tasks = list(_pending_tasks)
+    queue_size = len(pending_tasks)
+    for index, task in enumerate(pending_tasks, start=1):
+        with task.mgr.lock:
+            job = task.mgr.jobs.get(task.job_id)
+            if job and job.get("state") == "queued":
+                job["queue_position"] = index
+                job["queue_size"] = queue_size
+
+
+def _remove_pending_task(job_id: str) -> None:
+    with _queue_lock:
+        _pending_tasks[:] = [task for task in _pending_tasks if task.job_id != job_id]
+    _refresh_pending_positions()
 
 
 def _worker_loop() -> None:
     global _worker_running
     while True:
         task = _job_queue.get()
+        _remove_pending_task(task.job_id)
         _worker_running = task.job_id
         try:
             _thread_mgr.mgr = task.mgr
@@ -167,8 +211,11 @@ def _worker_loop() -> None:
                 if not job or job["state"] == "cancelled":
                     continue
                 job["state"] = "running"
+                job["started_at"] = time.time()
+                job["queue_position"] = 0
+                job["queue_size"] = len(_pending_tasks)
             log_event(logging.INFO, "job_dequeued", job_id=task.job_id, prefix=task.prefix,
-                      pending=_job_queue.qsize())
+                      pending=len(_pending_tasks))
             task.run_fn(task.job_id, task.input_path, task.job_dir, task.query)
         except Exception as exc:
             log_event(logging.ERROR, "worker_exception", job_id=task.job_id, error=str(exc))
@@ -180,7 +227,7 @@ def _worker_loop() -> None:
         finally:
             with task.mgr.lock:
                 job = task.mgr.jobs.get(task.job_id)
-                if job and "completed_at" not in job:
+                if job and not isinstance(job.get("completed_at"), (int, float)):
                     job["completed_at"] = time.time()
             _worker_running = None
             _job_queue.task_done()
@@ -197,7 +244,7 @@ def _cleanup_loop() -> None:
             expired: list[str] = []
             with mgr.lock:
                 for job_id, job in mgr.jobs.items():
-                    if job.get("state") in {"completed", "failed"}:
+                    if job.get("state") in {"completed", "failed", "cancelled"}:
                         ts = job.get("completed_at")
                         if isinstance(ts, (int, float)) and ts < cutoff:
                             expired.append(job_id)
@@ -206,6 +253,7 @@ def _cleanup_loop() -> None:
 
 
 def _remove_job(mgr: JobManager, job_id: str) -> None:
+    _remove_pending_task(job_id)
     job_dir = ""
     with mgr.lock:
         job = mgr.jobs.pop(job_id, None)
@@ -277,10 +325,13 @@ async def _upload_audio(request: Request, job_dir: Path, input_ext: str) -> tupl
     return job_id, input_path
 
 
-def _job_dict(job_id: str, job_dir_full: Path, output_path: Path) -> dict[str, object]:
+def _job_dict(prefix: str, job_id: str, job_dir_full: Path, output_path: Path) -> dict[str, object]:
+    now = time.time()
     return {
         "id": job_id, "state": "queued", "stage": "queued", "percent": None,
         "error": "", "logs": [], "directory": str(job_dir_full),
+        "endpoint": prefix, "queued_at": now, "started_at": None, "completed_at": None,
+        "queue_position": None, "queue_size": None,
         "output": str(output_path), "audio": "", "audio_ready": False,
         "segment_index": 0, "segment_total": 0,
         "segment_start_seconds": None, "segment_end_seconds": None, "segment_completed": 0,
@@ -296,7 +347,7 @@ def _make_routes(prefix: str, mgr: JobManager,
     router = APIRouter(prefix=f"/{prefix}", tags=[prefix])
 
     @router.post("", status_code=202)
-    async def create(request: Request) -> dict[str, str]:
+    async def create(request: Request) -> dict[str, object]:
         query = {key: [value] for key, value in request.query_params.items()}
         idem_key = query.pop("key", [None])[0]
 
@@ -306,7 +357,12 @@ def _make_routes(prefix: str, mgr: JobManager,
                 job, _public = mgr.snapshot(existing_id)
                 if job and job["state"] in {"queued", "running", "completed"}:
                     log_event(logging.INFO, "job_idempotent_hit", job_id=existing_id, key=idem_key, state=job["state"])
-                    return {"id": existing_id, "state": job["state"]}
+                    return {
+                        "id": existing_id,
+                        "state": str(job["state"]),
+                        "queue_position": job.get("queue_position"),
+                        "queue_size": job.get("queue_size"),
+                    }
                 with _job_keys_lock:
                     if lookup_idempotency_key(idem_key) == existing_id:
                         remove_idempotency_key_for_job(existing_id)
@@ -314,7 +370,7 @@ def _make_routes(prefix: str, mgr: JobManager,
         job_base = ROOT / prefix
         job_id, input_path = await _upload_audio(request, job_base, safe_audio_ext(query_value(query, "input_ext", "wav")))
         output_path = (job_base / job_id) / "output.ja.srt"
-        job = _job_dict(job_id, job_base / job_id, output_path)
+        job = _job_dict(prefix, job_id, job_base / job_id, output_path)
         with mgr.lock:
             mgr.jobs[job_id] = job
         if idem_key:
@@ -323,7 +379,13 @@ def _make_routes(prefix: str, mgr: JobManager,
                   input=str(input_path), input_size_bytes=input_path.stat().st_size, output=str(output_path))
 
         enqueue_job(JobTask(prefix, mgr, job_id, input_path, job_base / job_id, query, run_fn))
-        return {"id": job_id, "state": "queued"}
+        _job, public = mgr.require_snapshot(job_id)
+        return {
+            "id": job_id,
+            "state": "queued",
+            "queue_position": public.get("queue_position"),
+            "queue_size": public.get("queue_size"),
+        }
 
     @router.get("/{job_id}")
     def get_job(job_id: str) -> dict[str, object]:
@@ -373,19 +435,28 @@ def _make_routes(prefix: str, mgr: JobManager,
         with mgr.lock:
             job = mgr.jobs.get(job_id)
             process = job.get("process") if job else None
+            state = str(job.get("state")) if job else ""
             if job:
                 job["state"] = "cancelled"
+                job["stage"] = "cancelled"
+                job["percent"] = None
+                job["completed_at"] = time.time()
         if not job:
             raise HTTPException(status_code=404, detail="job not found")
+        _remove_pending_task(job_id)
         if isinstance(process, subprocess.Popen):
             subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-        shutil.rmtree(str(job["directory"]), ignore_errors=True)
-        with mgr.lock:
-            mgr.jobs.pop(job_id, None)
+        if state in {"completed", "failed", "cancelled"}:
+            shutil.rmtree(str(job["directory"]), ignore_errors=True)
+            with mgr.lock:
+                mgr.jobs.pop(job_id, None)
+            remove_idempotency_key_for_job(job_id)
+            log_event(logging.INFO, "job_deleted", job_id=job_id, prefix=prefix)
+            return {"id": job_id, "state": "deleted"}
         remove_idempotency_key_for_job(job_id)
-        log_event(logging.INFO, "job_deleted", job_id=job_id, prefix=prefix)
-        return {"id": job_id, "state": "deleted"}
+        log_event(logging.INFO, "job_cancelled", job_id=job_id, prefix=prefix, previous_state=state)
+        return {"id": job_id, "state": "cancelled"}
 
     if has_result:
 

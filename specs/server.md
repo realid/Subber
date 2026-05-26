@@ -30,6 +30,23 @@ Subber 服务端按职责拆成两个外部服务：
 
 模型常驻不代表任务并发。音频服务使用单 GPU worker 队列串行执行 Demucs/Whisper 任务，避免多个长音频任务同时占用显存和中间 tensor。
 
+## 服务端队列
+
+音频服务提交 `/demucs`、`/transcribe`、`/pipeline` 或兼容 `/jobs` 后立即返回 job id，并把任务放入单 worker 队列。queued job 的公开状态必须包含：
+
+- `queue_position`: 当前排队位置，从 1 开始；running job 为 0。
+- `queue_size`: 当前等待队列长度。
+- `endpoint`: 任务来源 endpoint。
+- `queued_at`、`started_at`、`completed_at`: 服务端时间戳。
+
+`/ready` 返回 `queue.running`、`queue.pending` 和 `queue.items`，用于客户端判断服务是空闲、忙碌还是排队中。SSE 状态流会在排队位置变化时推送新的 queued 状态。
+
+取消语义：
+
+- queued job 收到 `DELETE /{endpoint}/{job_id}` 后标记为 `cancelled`，并从 pending 顺序表移除。
+- running job 收到 DELETE 后设置 `cancelled`；如果当前阶段有子进程，服务端会尽力终止子进程。GPU 内部推理阶段按阶段边界响应取消。
+- completed/failed/cancelled job 再收到 DELETE 时执行清理并返回 `deleted`。
+
 ## 长音频切分
 
 `/transcribe` 和 `/pipeline` 支持请求级 `segment_*` 参数：

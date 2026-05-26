@@ -103,6 +103,17 @@ def segment_description(state: dict[str, object], fallback: str) -> str:
     return f"{fallback} {index}/{total} {start}-{end}"
 
 
+def queue_description(state: dict[str, object]) -> str:
+    try:
+        position = int(state.get("queue_position") or 0)
+        size = int(state.get("queue_size") or 0)
+    except (TypeError, ValueError):
+        return "排队中"
+    if position > 0 and size > 0:
+        return f"排队中 {position}/{size}"
+    return "排队中"
+
+
 def is_retryable_http_error(exc: Exception) -> bool:
     if isinstance(exc, httpx.RequestError):
         return True
@@ -180,16 +191,8 @@ def _display_width(s: str) -> int:
 
 
 def print_section(title: str, number: int) -> None:
-    width = ui_width()
-    if number > 0:
-        text = f" {number}. {title} "
-    else:
-        text = f" {title} "
-    text_width = _display_width(text)
-    pad = max(0, width - text_width)
-    left = pad // 2
-    right = pad - left
-    print(f"{'─' * left}{text}{'─' * right}", file=sys.stderr, flush=True)
+    prefix = f"{number}. " if number > 0 else ""
+    print(f"\n{prefix}{title}", file=sys.stderr, flush=True)
 
 
 def default_audio_output(output_srt: Path) -> Path:
@@ -517,9 +520,14 @@ def main() -> int:
             percent = int(raw_percent) if raw_percent is not None else None
             demucs_index = demucs_stage_index(stage)
             if stage in {"queued"}:
+                description = queue_description(state)
+                if stage_progress is None or stage_progress_key != stage:
+                    finish_stage_progress(done=True)
+                    stage_progress_key = stage
+                    stage_progress = TerminalProgress(description)
+                stage_progress.update(label=description)
                 return status
             if demucs_index is not None:
-                finish_stage_progress(done=True)
                 show_demucs(stage, percent)
                 return status
             if stage == "normalizing" and demucs_total > 0 and not demucs_section_printed:

@@ -69,6 +69,7 @@ def job_public(job: dict[str, object]) -> dict[str, object]:
         key: job.get(key)
         for key in (
             "id", "state", "stage", "percent", "error", "logs", "directory", "audio_ready",
+            "endpoint", "queue_position", "queue_size", "queued_at", "started_at", "completed_at",
             "segment_index", "segment_total", "segment_start_seconds", "segment_end_seconds",
             "segment_completed",
         )

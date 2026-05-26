@@ -3,6 +3,7 @@ import unittest
 from subber.remote_whisper_client import (
     build_idempotency_key,
     format_clock,
+    queue_description,
     segment_description,
     select_endpoint,
 )
@@ -30,6 +31,10 @@ class RemoteWhisperClientTest(unittest.TestCase):
     def test_segment_description_ignores_single_segment(self) -> None:
         state = {"segment_index": 1, "segment_total": 1}
         self.assertEqual(segment_description(state, "听译"), "听译")
+
+    def test_queue_description_adds_position(self) -> None:
+        self.assertEqual(queue_description({"queue_position": 2, "queue_size": 5}), "排队中 2/5")
+        self.assertEqual(queue_description({}), "排队中")
 
     def test_select_endpoint(self) -> None:
         self.assertEqual(select_endpoint("demucs", "1"), "demucs")
