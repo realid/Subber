@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import os
 import shutil
 import signal
@@ -34,7 +35,6 @@ _ok = _ui.ok
 _warn = _ui.warn
 _fail = _ui.fail
 
-
 def _apply_demucs_mode(cfg: Config, mode: str | None) -> None:
     selected = (mode or cfg.demucs.mode).strip().lower()
     if selected not in {"off", "fast", "best", "custom"}:
@@ -47,6 +47,50 @@ def _apply_demucs_mode(cfg: Config, mode: str | None) -> None:
         cfg.demucs.model = preset.model
         cfg.demucs.shifts = preset.shifts
         cfg.demucs.overlap = preset.overlap
+
+
+def _parse_on_off(value: str) -> bool | None:
+    normalized = value.strip().lower()
+    if normalized == "on":
+        return True
+    if normalized == "off":
+        return False
+    return None
+
+
+def _apply_cli_overrides(cfg: Config, args: argparse.Namespace) -> None:
+    _apply_demucs_mode(cfg, getattr(args, "demucs", None))
+    if getattr(args, "audio_upload", None):
+        cfg.audio.upload_format = args.audio_upload
+    if getattr(args, "whisper_api", None):
+        parsed = urlparse(args.whisper_api)
+        if not parsed.hostname or not parsed.port:
+            _fail("--whisper-api 需要完整 URL，例如 http://192.168.1.6:8082")
+            sys.exit(2)
+        cfg.whisper.remote.host = parsed.hostname
+        cfg.whisper.remote.port = parsed.port
+        cfg.whisper.remote.prefer = True
+        cfg.whisper.remote.require = True
+    if getattr(args, "translate_api", None):
+        cfg.translate.api.base_url = args.translate_api.rstrip("/")
+    if getattr(args, "translate_model", None):
+        cfg.translate.api.model = args.translate_model
+    if getattr(args, "translate_api_key_env", None):
+        env_name = args.translate_api_key_env
+        api_key = os.getenv(env_name)
+        if not api_key:
+            _fail(f"环境变量未设置或为空: {env_name}")
+            sys.exit(2)
+        cfg.translate.api.api_key = api_key
+    if getattr(args, "translate_stream", None):
+        stream = _parse_on_off(args.translate_stream)
+        if stream is None:
+            _fail("--translate-stream 只能是 on 或 off")
+            sys.exit(2)
+        cfg.translate.api.stream = stream
+    if getattr(args, "translate_ctx", None):
+        cfg.translate.api.ctx = args.translate_ctx
+    resolve_whisper_quality(cfg)
 
 
 def _demucs_label(cfg: Config) -> str:
@@ -321,91 +365,104 @@ def _translate(ja_srt: str, zh_srt: str, base_url: str, cfg: Config) -> None:
 
 # ── main ───────────────────────────────────────────────────────────
 
-def main() -> int:
-    signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
+def _resolve_prefix(input_path: str, args: argparse.Namespace) -> str:
+    if args.output_prefix:
+        return args.output_prefix
+    prefix = default_prefix(Path(input_path))
+    if args.output_dir:
+        return str(Path(args.output_dir) / Path(prefix).name)
+    return prefix
 
-    parser = argparse.ArgumentParser(description="Subber — 多语种视频听译 -> 中文字幕")
-    parser.add_argument("input", nargs="?", help="Input video/audio/srt file")
-    parser.add_argument("prefix", nargs="?", help="Output prefix")
-    parser.add_argument(
-        "--demucs",
-        choices=["off", "fast", "best", "custom"],
-        default=None,
-        help="Voice separation mode: off, fast, best, or custom config.",
-    )
-    parser.add_argument(
-        "--stage",
-        choices=["auto", "demucs", "transcribe", "translate"],
-        default="auto",
-        help="Run only one pipeline stage: demucs, transcribe, translate, or auto.",
-    )
-    args = parser.parse_args()
 
-    if not args.input:
-        parser.print_help()
-        return 1
+def _task_plan(task: str, kind: str | None) -> tuple[bool, bool, bool] | None:
+    if kind is None:
+        return None
+    if task == "run":
+        return kind != "srt", True, False
+    if task == "demucs":
+        return True, False, True
+    if task == "transcribe":
+        return True, False, False
+    if task == "translate":
+        return False, True, False
+    return None
 
-    cfg = config
-    _apply_demucs_mode(cfg, args.demucs)
-    resolve_whisper_quality(cfg)
-    input_path = args.input
 
+def _validate_task_input(task: str, kind: str | None, path: Path) -> str | None:
+    if kind is None:
+        return "不支持的输入类型"
+    if task in {"demucs", "transcribe"} and kind == "srt":
+        return f"{task} 不支持 SRT 输入"
+    if task == "translate" and kind != "srt":
+        return "translate 只支持 .srt 或 .ja.srt 输入"
+    if task == "demucs" and kind == "audio" and is_vocals_wav(path):
+        return ".vocals.wav 已经是人声文件，不需要 demucs"
+    return None
+
+
+def _print_dry_run(
+    task: str,
+    input_path: str,
+    prefix: str,
+    kind: str,
+    cfg: Config,
+    *,
+    do_transcribe: bool,
+    do_translate: bool,
+    do_demucs_only: bool,
+) -> None:
+    ja_srt = input_path if kind == "srt" else f"{prefix}.ja.srt"
+    zh_srt = f"{prefix}.zh.srt"
+    rows = [
+        ("任务", task),
+        ("输入", input_path),
+        ("类型", kind),
+    ]
+    if do_transcribe:
+        rows.append(("听译服务", f"http://{cfg.whisper.remote.host}:{cfg.whisper.remote.port}"))
+        rows.append(("Demucs", _demucs_label(cfg) if cfg.demucs.enable else "off"))
+        rows.append(("上传格式", cfg.audio.upload_format))
+        rows.append(("日文字幕", ja_srt))
+    if do_demucs_only:
+        rows.append(("人声音频", str(vocals_output_path(ja_srt))))
+    if do_translate:
+        rows.append(("翻译服务", f"{_translate_api_base_url(cfg)} ({cfg.translate.api.model})"))
+        rows.append(("中文字幕", zh_srt))
+    _ui.summary_table(rows)
+
+
+def run_one(task: str, input_path: str, prefix: str, cfg: Config, *, dry_run: bool = False) -> int:
     p = Path(input_path)
-    if args.prefix:
-        prefix = args.prefix
-    else:
-        prefix = default_prefix(p)
-
     kind = detect_input(input_path)
-    do_transcribe = kind != "srt"
-    do_translate = os.getenv("DO_TRANSLATE", "1") != "0"
-    do_demucs_only = args.stage == "demucs"
-    if args.stage == "transcribe":
-        do_transcribe = True
-        do_translate = False
-        cfg.demucs.mode = "off"
-        cfg.demucs.enable = False
-        resolve_whisper_quality(cfg)
-    elif args.stage == "translate":
-        do_transcribe = False
-        do_translate = True
-    elif args.stage == "demucs":
-        do_transcribe = True
-        do_translate = False
-        if cfg.demucs.enable is False:
-            _fail("--stage demucs 需要启用 Demucs；请不要同时使用 --demucs off。")
-            return 1
-    vocals_input = kind == "audio" and is_vocals_wav(p)
-
-    if kind == "srt":
-        if args.stage in {"demucs", "transcribe"}:
-            _fail(f"{kind} 输入不支持 --stage {args.stage}")
-            return 1
-        do_transcribe = False
-    elif kind is None:
-        _fail(f"不支持的输入类型: {input_path}")
+    validation_error = _validate_task_input(task, kind, p)
+    if validation_error:
+        _fail(f"{input_path}: {validation_error}")
         _fail("支持: 视频 mp4/mov/mkv/avi/webm/ts，音频 wav/mp3/m4a/aac/flac/ogg/opus/wma，字幕 srt。")
         return 1
-
-    if args.stage == "translate" and kind != "srt":
-        ja_candidate = Path(input_path)
-        if ja_candidate.suffix.lower() != ".srt":
-            _fail("--stage translate 需要输入 .srt 或 .ja.srt 文件。")
-            return 1
-
+    assert kind is not None
     if not p.exists():
         _fail(f"输入文件不存在: {input_path}")
         return 1
 
+    plan = _task_plan(task, kind)
+    if plan is None:
+        _fail(f"不支持的任务: {task}")
+        return 1
+    do_transcribe, do_translate, do_demucs_only = plan
+    if task == "run" and kind == "srt":
+        do_transcribe = False
+        do_translate = True
+
+    vocals_input = kind == "audio" and is_vocals_wav(p)
     if vocals_input:
-        if do_demucs_only:
-            _fail(".vocals.wav 已经是人声文件，不需要 --stage demucs。")
-            return 1
         cfg.demucs.mode = "off"
         cfg.demucs.enable = False
         if str(cfg.whisper.quality.profile).strip().lower() == "auto":
             cfg.whisper.quality.profile = "demucs"
-        resolve_whisper_quality(cfg)
+    if do_demucs_only and not cfg.demucs.enable:
+        _fail("demucs 任务需要启用 Demucs；请不要同时使用 --demucs off。")
+        return 1
+    resolve_whisper_quality(cfg)
 
     if do_transcribe:
         _require_cmd("ffmpeg")
@@ -414,7 +471,18 @@ def main() -> int:
     ja_srt = input_path if kind == "srt" else f"{prefix}.ja.srt"
     zh_srt = f"{prefix}.zh.srt"
 
-    _ui.banner()
+    if dry_run:
+        _print_dry_run(
+            task,
+            input_path,
+            prefix,
+            kind,
+            cfg,
+            do_transcribe=do_transcribe,
+            do_translate=do_translate,
+            do_demucs_only=do_demucs_only,
+        )
+        return 0
 
     if do_demucs_only:
         mode = "只做人声分离"
@@ -431,17 +499,12 @@ def main() -> int:
             _info("人声输入: 已检测到 .vocals.wav，跳过音频提取和 Demucs")
         _info(f"VAD: {_vad_label(cfg)}")
         sg = cfg.whisper.segmentation
-        seg_text = (
-            f"on, {sg.segment_seconds}s, overlap={sg.overlap_seconds}s"
-            if sg.enable else "off"
-        )
+        seg_text = f"on, {sg.segment_seconds}s, overlap={sg.overlap_seconds}s" if sg.enable else "off"
         _info(f"分段: {seg_text}")
 
     Path(prefix).parent.mkdir(parents=True, exist_ok=True)
-
     t_total_start = time.monotonic()
 
-    # ── transcribe ──
     if do_transcribe:
         _ui.step("音频预处理与上传", number=1)
         t0 = time.monotonic()
@@ -478,7 +541,7 @@ def main() -> int:
                 _run_local_whisper(audio_path, ja_srt, cfg)
         else:
             if do_demucs_only:
-                _fail("--stage demucs 需要远程听译服务。")
+                _fail("demucs 任务需要远程听译服务。")
                 return 1
             _ui.step_done(time.monotonic() - t0)
             _ui.step("听译", number=3)
@@ -488,7 +551,6 @@ def main() -> int:
         if not remote_ran:
             _ui.step_done(time.monotonic() - t0)
 
-    # ── translate ──
     if do_translate:
         if not Path(ja_srt).exists():
             _fail(f"找不到字幕文件: {ja_srt}")
@@ -504,7 +566,6 @@ def main() -> int:
         _translate(ja_srt, zh_srt, base_url, cfg)
         _ui.step_done(time.monotonic() - t0)
 
-    # ── done ──
     total_elapsed = time.monotonic() - t_total_start
     print()
     _ok(f"完成 · 总耗时 {format_duration(total_elapsed)}")
@@ -522,6 +583,95 @@ def main() -> int:
     if rows:
         _ui.summary_table(rows)
 
+    return 0
+
+
+def _add_common_options(parser: argparse.ArgumentParser, *, include_translate: bool = True) -> None:
+    parser.add_argument("inputs", nargs="+", help="Input video/audio/srt files")
+    parser.add_argument("--output-dir", help="Output directory")
+    parser.add_argument("--output-prefix", help="Output prefix, only allowed with one input")
+    parser.add_argument("--fail-fast", action="store_true", help="Stop on first failed input")
+    parser.add_argument("--dry-run", action="store_true", help="Print execution plan without running")
+    parser.add_argument("--whisper-api", help="Remote Whisper service URL, e.g. http://192.168.1.6:8082")
+    parser.add_argument("--audio-upload", choices=["auto", "wav", "flac"], help="Audio upload format")
+    if include_translate:
+        parser.add_argument("--translate-api", help="OpenAI-compatible /v1 base URL")
+        parser.add_argument("--translate-model", help="OpenAI-compatible model name")
+        parser.add_argument("--translate-api-key-env", help="Environment variable containing API key")
+        parser.add_argument("--translate-stream", choices=["on", "off"], help="Enable translation stream")
+        parser.add_argument("--translate-ctx", type=int, help="Translation provider context size")
+
+
+def _add_demucs_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--demucs",
+        choices=["off", "fast", "best", "custom"],
+        default=None,
+        help="Voice separation mode: off, fast, best, or custom config.",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Subber — 多语种视频听译 -> 中文字幕")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    run_parser = subparsers.add_parser("run", help="Run full pipeline")
+    _add_common_options(run_parser)
+    _add_demucs_option(run_parser)
+
+    demucs_parser = subparsers.add_parser("demucs", help="Separate vocals only")
+    _add_common_options(demucs_parser, include_translate=False)
+    _add_demucs_option(demucs_parser)
+
+    transcribe_parser = subparsers.add_parser("transcribe", help="Generate source-language SRT")
+    _add_common_options(transcribe_parser, include_translate=False)
+    _add_demucs_option(transcribe_parser)
+
+    translate_parser = subparsers.add_parser("translate", help="Translate existing SRT")
+    _add_common_options(translate_parser)
+
+    return parser
+
+
+def main() -> int:
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
+    parser = build_parser()
+    args = parser.parse_args()
+
+    if args.output_prefix and len(args.inputs) != 1:
+        parser.error("--output-prefix 只允许在单文件输入时使用")
+    if args.output_prefix and args.output_dir:
+        parser.error("--output-prefix 不能和 --output-dir 同时使用")
+
+    _ui.banner()
+    if len(args.inputs) > 1:
+        _info(f"队列: {len(args.inputs)} 个文件")
+        _info(f"任务: {args.command}")
+        if args.output_dir:
+            _info(f"输出目录: {args.output_dir}")
+
+    failures: list[tuple[str, int]] = []
+    for index, input_path in enumerate(args.inputs, start=1):
+        if len(args.inputs) > 1:
+            _ui.step(f"队列 {index}/{len(args.inputs)} · {Path(input_path).name}")
+        cfg = copy.deepcopy(config)
+        _apply_cli_overrides(cfg, args)
+        prefix = _resolve_prefix(input_path, args)
+        code = run_one(args.command, input_path, prefix, cfg, dry_run=args.dry_run)
+        if code != 0:
+            failures.append((input_path, code))
+            if args.fail_fast:
+                break
+
+    if failures:
+        print()
+        _fail(f"失败: {len(failures)} / {len(args.inputs)}")
+        for input_path, code in failures:
+            _fail(f"{input_path}: exit {code}")
+        return failures[0][1] or 1
+    if len(args.inputs) > 1:
+        print()
+        _ok(f"队列完成: {len(args.inputs)} / {len(args.inputs)}")
     return 0
 
 

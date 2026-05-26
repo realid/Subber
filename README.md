@@ -6,24 +6,27 @@
 
 ```bash
 # 完整听译 + 翻译
-subber movie.mp4
+subber run movie.mp4
 
 # 只听译
-subber --stage transcribe movie.wav
+subber transcribe movie.wav
 
 # 只翻译已有字幕
-subber --stage translate movie.ja.srt
+subber translate movie.ja.srt
 
 # 只做人声分离，输出 movie.vocals.wav
-subber --stage demucs movie.wav
+subber demucs movie.wav
 
 # 指定输出前缀
-subber movie.mp4 ./out/movie
+subber run movie.mp4 --output-prefix ./out/movie
+
+# 多文件队列，按顺序串行处理
+subber run *.mp4 --output-dir ./out
 
 # 选择人声分离模式
-subber movie.mp4 --demucs off     # 最快，不跑 Demucs
-subber movie.mp4 --demucs fast    # 默认，htdemucs
-subber movie.mp4 --demucs best    # 最慢，htdemucs_ft
+subber run movie.mp4 --demucs off     # 最快，不跑 Demucs
+subber run movie.mp4 --demucs fast    # htdemucs
+subber run movie.mp4 --demucs best    # 最慢，htdemucs_ft
 ```
 
 ## 部署远端服务
@@ -64,12 +67,23 @@ translate:
 
 只要服务提供 `/v1/models` 和 `/v1/chat/completions`，后端可以是 llama.cpp、vLLM、SGLang 或其他兼容实现。旧的 `translate.remote/model/server` 仍保留给部署脚本和兼容配置使用。
 
-阶段可用 `--stage auto|demucs|transcribe|translate` 拆开评估：
+客户端用子命令拆开评估：
 
-- `auto`: 默认全流程。视频输入执行提取音频、听译、翻译；音频输入执行听译、翻译；SRT 输入只翻译。
+- `run`: 全流程。视频/音频输入执行音频预处理、听译、翻译；SRT 输入只翻译。
 - `demucs`: 只做人声分离，必须启用 Demucs，输出 `<prefix>.vocals.wav`。
-- `transcribe`: 只做听译，自动关闭 Demucs；如输入 `<name>.vocals.wav`，会按人声分离后的 VAD profile 听译。
+- `transcribe`: 只做听译，支持视频/音频/`.vocals.wav`；是否做人声分离由 `--demucs` 或配置决定。
 - `translate`: 只翻译已有 `.srt` / `.ja.srt`。
+
+通用参数：
+
+- `INPUT...`: 一个或多个输入文件，队列按顺序串行处理。
+- `--output-dir DIR`: 多文件输出目录；每个文件使用自己的默认前缀。
+- `--output-prefix PREFIX`: 单文件输出前缀，不能和 `--output-dir` 同时使用。
+- `--fail-fast`: 队列中遇到第一个失败就停止。
+- `--dry-run`: 只显示执行计划，不调用远端服务。
+- `--whisper-api URL`: 覆盖远端听译服务，例如 `http://192.168.1.6:8082`。
+- `--audio-upload auto|wav|flac`: 覆盖上传格式。
+- `--translate-api URL`、`--translate-model MODEL`、`--translate-api-key-env ENV`、`--translate-stream on|off`、`--translate-ctx N`: 覆盖 OpenAI-compatible 翻译服务。
 
 VAD 可用 `whisper.quality.profile` 自动选择参数：
 

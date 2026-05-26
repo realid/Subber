@@ -42,8 +42,7 @@ class TerminalUI:
         if self.console is not None:
             self.console.print(markup, style=style)
             return
-        plain = re.sub(r"\[/?\w+\s*\]", "", markup)
-        plain = re.sub(r"\[/?\w+\]", "", plain)
+        plain = re.sub(r"\[/?[A-Za-z][^\]]*\]", "", markup)
         print(plain, flush=True)
 
     def banner(self) -> None:
