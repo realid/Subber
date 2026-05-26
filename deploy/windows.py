@@ -18,17 +18,13 @@ from pathlib import Path
 
 # ── constants ───────────────────────────────────────────────────────
 
-WHISPER_RELEASE = "v1.8.4"
-WHISPER_CUDA_VER = "12.4.0"
-WHISPER_MODEL_FILE = "ggml-large-v3.bin"
-VAD_MODEL_FILE = "ggml-silero-v6.2.0.bin"
 LLAMA_RELEASE = "b4783"
 TRANSLATE_MODEL_FILE = "Sakura-Galtransl-14B-v3.8-Q4_K_M.gguf"
 TRANSLATE_MODEL_REPO = "SakuraLLM/Sakura-GalTransl-14B-v3.8"
 TRANSLATE_MODEL_ALIAS = "sakura-galtransl-14b"
 DEMUCS_MODEL_NAME = "htdemucs_ft"
 
-PROJECT_DIR = Path(__file__).resolve().parent
+PROJECT_DIR = Path(__file__).resolve().parent.parent
 CONFIG_PATH = PROJECT_DIR / "config.yaml"
 PROXY = ""
 
@@ -135,37 +131,15 @@ def detect_root(ssh_target: str) -> str:
     return f"{disk}:/ai"
 
 def ensure_whisper(ssh_target: str, root: str) -> str:
-    cli = f"{root}/whisper/bin/Release/whisper-cli.exe"
-    models = f"{root}/models"
-    _ps_runcode(ssh_target, f"New-Item -ItemType Directory -Force -Path '{models}' | Out-Null")
-
-    if not _check_exists(ssh_target, cli):
-        info(f"下载 whisper.cpp {WHISPER_RELEASE} CUDA ...")
-        url = f"https://github.com/ggerganov/whisper.cpp/releases/download/{WHISPER_RELEASE}/whisper-cublas-{WHISPER_CUDA_VER}-bin-x64.zip"
-        _ps_stream(ssh_target, f"""$ProgressPreference='SilentlyContinue'
-$tmp='{root}/whisper-tmp'; $dir='{root}/whisper'
-New-Item -ItemType Directory -Force -Path $tmp,$dir | Out-Null
-Write-Output '下载中...'
-Invoke-WebRequest -Uri '{url}' -OutFile '{root}/whisper-cuda.zip'{_iwr_proxy()}
-Write-Output '解压中...'
-Expand-Archive -Path '{root}/whisper-cuda.zip' -DestinationPath $tmp -Force
-if (Test-Path '$tmp/Release') {{
-    New-Item -ItemType Directory -Force -Path '$dir/bin' | Out-Null
-    Move-Item -Path '$tmp/Release' -Destination '$dir/bin/Release' -Force
-}}
-Remove-Item $tmp -Recurse -Force
-Remove-Item '{root}/whisper-cuda.zip'
-Write-Output 'OK'""")
-    ok(f"whisper-cli: {cli}")
-
-    for repo, fname in [("ggerganov/whisper.cpp", WHISPER_MODEL_FILE), ("ggml-org/whisper-vad", VAD_MODEL_FILE)]:
-        if not _check_exists(ssh_target, f"{models}/{fname}"):
-            info(f"下载 {fname} ...")
-            if _ps_stream(ssh_target, f"{_proxy_env()}$env:PYTHONIOENCODING='utf-8';hf download {repo} {fname} --local-dir {models}") != 0:
-                die(f"模型下载失败: {fname}")
-        ok(f"模型: {models}/{fname}")
-
-    return cli
+    """Whisper is now served via faster-whisper (Python lib) in the Demucs venv.
+    The model is downloaded by ensure_llama as part of translate model setup."""
+    model_dir = f"{root}/models/faster-whisper-large-v3"
+    if not _check_exists(ssh_target, f"{model_dir}/model.bin"):
+        info("下载 faster-whisper 模型 (~3 GB) ...")
+        if _ps_stream(ssh_target, f"{_proxy_env()}$env:HF_ENDPOINT='https://hf-mirror.com'; $env:PYTHONIOENCODING='utf-8';hf download Systran/faster-whisper-large-v3 --local-dir {model_dir}") != 0:
+            die("faster-whisper 模型下载失败")
+    ok(f"faster-whisper 模型: {model_dir}")
+    return model_dir
 
 def ensure_llama(ssh_target: str, root: str) -> str:
     models = f"{root}/models"
@@ -208,11 +182,11 @@ def ensure_demucs(ssh_target: str, root: str) -> str:
         if _ps_stream(ssh_target, f"""New-Item -ItemType Directory -Force -Path '{root}/demucs' | Out-Null
 python -m venv '{root}/demucs/.venv'
 & '{venv_python}' -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu121 -q
-& '{venv_python}' -m pip install demucs soundfile fastapi uvicorn -q
+& '{venv_python}' -m pip install demucs soundfile fastapi uvicorn faster-whisper -q
 Write-Output 'OK'""") != 0:
             die("Demucs 安装失败")
     else:
-        _ps_runcode(ssh_target, f"& '{venv_python}' -m pip install fastapi uvicorn -q")
+        _ps_runcode(ssh_target, f"& '{venv_python}' -m pip install fastapi uvicorn faster-whisper -q")
 
     if not model_ok:
         info(f"下载 Demucs 模型 {DEMUCS_MODEL_NAME} (~80 MB) ...")
@@ -225,30 +199,36 @@ Write-Output 'OK'""") != 0:
 def deploy_scripts(ssh_target: str, root: str, venv_python: str, llama_server_path: str) -> None:
     """SCP service files and generate start scripts with correct paths."""
     whisper_dir = f"{root}/whisper"
-    _ps_runcode(ssh_target, f"New-Item -ItemType Directory -Force -Path '{whisper_dir}' | Out-Null")
+    server_dir = f"{whisper_dir}/server"
+    _ps_runcode(ssh_target, f"New-Item -ItemType Directory -Force -Path '{server_dir}' | Out-Null")
 
-    # SCP service files
-    for fname in ["whisper_remote_service.py", "transcribe_srt_chunked.py"]:
-        src = PROJECT_DIR / fname
+    # SCP server package
+    for mod in ["__init__.py", "main.py", "jobs.py", "audio.py", "engines.py"]:
+        src = PROJECT_DIR / "server" / mod
         if src.exists():
-            _scp(src, ssh_target, f"{whisper_dir}/{fname}")
-            ok(f"{fname} → {whisper_dir}/{fname}")
+            _scp(src, ssh_target, f"{server_dir}/{mod}")
 
-    # Generate start_whisper_service.ps1 with actual paths
+    # SCP tools
+    for script in ["transcribe_srt_chunked.py"]:
+        src = PROJECT_DIR / "tools" / script
+        if src.exists():
+            _scp(src, ssh_target, f"{whisper_dir}/{script}")
+
+    ok("server/ + tools → 远端")
+
+    # Generate start_whisper_service.ps1 — runs python -m server.main
     log = f"{whisper_dir}/whisper_service.log"
-    service_py = f"{whisper_dir}/whisper_remote_service.py"
     start_ps1 = f"{whisper_dir}/start_whisper_service.ps1"
     _ps_stream(ssh_target, f"""@"
 `$ErrorActionPreference = 'Stop'
 `$root = '{whisper_dir}'
 `$python = '{venv_python}'
-`$service = '{service_py}'
-`$existing = Get-CimInstance Win32_Process | Where-Object {{ (`$_.Name -like 'python*.exe') -and (`$_.CommandLine -like '*whisper_remote_service.py*') }}
+`$existing = Get-CimInstance Win32_Process | Where-Object {{ (`$_.Name -like 'python*.exe') -and (`$_.CommandLine -like '*server.main*') }}
 if (`$existing) {{ exit 0 }}
 `$run = Join-Path `$root 'run_whisper_service.ps1'
 @"
 `$env:PYTHONIOENCODING = 'utf-8'
-& '`$python' '`$service' *> '{log}'
+& '`$python' -m server.main *> '{log}'
 "@ | Set-Content -Encoding UTF8 `$run
 `$cmd = \\\"powershell.exe -NoProfile -ExecutionPolicy Bypass -File `$run\\\"
 `$result = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = `$cmd; CurrentDirectory = `$root }}
@@ -311,14 +291,9 @@ whisper:
     require: true
     remote_root: "{whisper_root}"
   model:
-    repo: "ggerganov/whisper.cpp"
-    file: "{WHISPER_MODEL_FILE}"
-  vad:
-    repo: "ggml-org/whisper-vad"
-    file: "{VAD_MODEL_FILE}"
-  language: "ja"
-  no_gpu: false
-  extra_args: "-bo 8 -bs 8 -sow -ml 42 -sns"
+    repo: "Systran/faster-whisper-large-v3"
+    name: "large-v3"
+    language: "ja"
   quality:
     profile: "auto"
     threshold: auto
@@ -430,7 +405,7 @@ def main():
     root = detect_root(ssh_target)
 
     # 2. Whisper
-    print("\n[2/7] 安装 whisper.cpp + 模型")
+    print("\n[2/7] 安装 faster-whisper 模型")
     ensure_whisper(ssh_target, root)
 
     # 3. Llama

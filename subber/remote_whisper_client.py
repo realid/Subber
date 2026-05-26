@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import signal
@@ -296,6 +297,14 @@ def main() -> int:
     parser.add_argument("--ui-whisper-step", type=int, default=3)
     args = parser.parse_args()
 
+    # Map old job_mode + demucs_enable to new endpoint prefix
+    if endpoint == "demucs":
+        endpoint = "demucs"
+    elif args.demucs_enable != "0":
+        endpoint = "pipeline"
+    else:
+        endpoint = "transcribe"
+
     params = {
         "model": args.model,
         "vad_model": args.vad_model,
@@ -312,13 +321,18 @@ def main() -> int:
         "segment_silence_threshold_db": args.segment_silence_threshold_db,
         "segment_overlap_seconds": args.segment_overlap_seconds,
         "whisper_extra_args": args.whisper_extra_args,
-        "demucs_enable": args.demucs_enable,
         "demucs_model": args.demucs_model,
         "demucs_shifts": args.demucs_shifts,
         "demucs_overlap": args.demucs_overlap,
-        "job_mode": args.job_mode,
         "input_ext": args.input_audio.suffix.lstrip(".").lower() or "wav",
     }
+    # Compute audio hash for idempotent reconnection
+    audio_hash = hashlib.sha256()
+    with open(args.input_audio, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            audio_hash.update(chunk)
+    params["key"] = audio_hash.hexdigest()
+
     url = args.base_url.rstrip("/")
     client = httpx.Client(trust_env=False, timeout=httpx.Timeout(30, read=None, write=120, pool=30))
     job_id = ""
@@ -346,7 +360,7 @@ def main() -> int:
     download_audio = str(args.download_audio).strip().lower()
     should_download_audio = (
         download_audio in {"1", "true", "yes", "on"}
-        or (download_audio == "auto" and (args.demucs_enable != "0" or args.job_mode == "demucs"))
+        or (download_audio == "auto" and endpoint in ("demucs", "pipeline"))
     )
     audio_output = args.audio_output or default_audio_output(args.output_srt)
 
@@ -359,7 +373,7 @@ def main() -> int:
         if not job_id:
             return
         try:
-            client.delete(f"{url}/jobs/{job_id}")
+            client.delete(f"{url}/{endpoint}/{job_id}")
         except httpx.HTTPError:
             pass
 
@@ -396,7 +410,7 @@ def main() -> int:
                     terminal_upload.completed = 0
                 try:
                     response = client.post(
-                        f"{url}/jobs",
+                        f"{url}/{endpoint}",
                         params=params,
                         headers={"Content-Length": str(total_bytes), "Content-Type": "application/octet-stream"},
                         content=upload_body(),
@@ -421,7 +435,32 @@ def main() -> int:
             elif terminal_upload is not None:
                 terminal_upload.finish(done=True)
         response.raise_for_status()
-        job_id = response.json()["id"]
+        resp_json = response.json()
+        job_id = resp_json["id"]
+        job_state = resp_json.get("state", "queued")
+
+        # Idempotent hit: job already completed, skip to result download
+        if job_state == "completed":
+            print(f"任务已完成 (复用): {job_id}", flush=True)
+            if endpoint in ("transcribe", "pipeline"):
+                result = client.get(f"{url}/{endpoint}/{job_id}/result")
+                result.raise_for_status()
+                if not srt_has_captions(result.content):
+                    raise RuntimeError("远程返回空字幕或无有效时间轴")
+                tmp_output = args.output_srt.with_name(f"{args.output_srt.name}.tmp")
+                tmp_output.write_bytes(result.content)
+                tmp_output.replace(args.output_srt)
+                print(f"远程听译完成: {args.output_srt}", flush=True)
+            if endpoint in ("demucs", "pipeline") and should_download_audio:
+                audio_tmp = audio_output.with_name(f"{audio_output.name}.tmp")
+                audio_resp = client.get(f"{url}/{endpoint}/{job_id}/audio")
+                if audio_resp.status_code != 404:
+                    audio_resp.raise_for_status()
+                    audio_tmp.write_bytes(audio_resp.content)
+                    audio_tmp.replace(audio_output)
+                    print(f"人声音频: {audio_output}", flush=True)
+            client.delete(f"{url}/{endpoint}/{job_id}").raise_for_status()
+            return 0
 
         progress = make_progress(console) if console is not None else None
         task_id = None
@@ -562,7 +601,7 @@ def main() -> int:
             nonlocal first_status_failure, last_status_warning, task_id
             while True:
                 try:
-                    state_response = client.get(f"{url}/jobs/{job_id}")
+                    state_response = client.get(f"{url}/{endpoint}/{job_id}")
                     state_response.raise_for_status()
                     first_status_failure = None
                 except (httpx.RequestError, httpx.HTTPStatusError) as exc:
@@ -597,7 +636,7 @@ def main() -> int:
         def stream_status_once() -> None:
             had_state = False
             try:
-                with client.stream("GET", f"{url}/jobs/{job_id}/events") as response:
+                with client.stream("GET", f"{url}/{endpoint}/{job_id}/events") as response:
                     response.raise_for_status()
                     if "text/event-stream" not in response.headers.get("content-type", ""):
                         raise RuntimeError("远程服务不支持 SSE 进度流")
@@ -673,12 +712,12 @@ def main() -> int:
             finish_stage_progress(done=True)
             stop_rich_progress()
 
-        if args.job_mode == "transcribe":
+        if endpoint in ("transcribe", "pipeline"):
             first_result_failure: float | None = None
             last_result_warning = 0.0
             while True:
                 try:
-                    result = client.get(f"{url}/jobs/{job_id}/result")
+                    result = client.get(f"{url}/{endpoint}/{job_id}/result")
                     result.raise_for_status()
                     break
                 except (httpx.RequestError, httpx.HTTPStatusError) as exc:
@@ -708,7 +747,7 @@ def main() -> int:
             audio_task = None
             terminal_audio: TerminalProgress | None = None
             try:
-                with client.stream("GET", f"{url}/jobs/{job_id}/audio") as audio_response:
+                with client.stream("GET", f"{url}/{endpoint}/{job_id}/audio") as audio_response:
                     if audio_response.status_code == 404:
                         print("警告: 远端没有可下载的人声音频，已跳过。", flush=True)
                         raise FileNotFoundError("remote separated audio not found")
@@ -743,7 +782,7 @@ def main() -> int:
                 print(f"人声音频: {audio_output}", flush=True)
             except FileNotFoundError:
                 audio_tmp.unlink(missing_ok=True)
-                if args.job_mode == "demucs":
+                if endpoint == "demucs":
                     raise RuntimeError("远端没有返回人声音频，Demucs 阶段失败")
             except Exception:
                 if audio_progress is not None:
@@ -752,9 +791,9 @@ def main() -> int:
                     terminal_audio.finish(done=False)
                 audio_tmp.unlink(missing_ok=True)
                 raise
-        client.delete(f"{url}/jobs/{job_id}").raise_for_status()
+        client.delete(f"{url}/{endpoint}/{job_id}").raise_for_status()
         job_id = ""
-        if args.job_mode == "demucs":
+        if endpoint == "demucs":
             print("远程人声分离完成", flush=True)
         else:
             print(f"远程听译完成: {args.output_srt}", flush=True)

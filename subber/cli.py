@@ -269,7 +269,7 @@ def _run_local_whisper(wav_path: str, ja_srt_path: str, cfg: Config) -> None:
     _ok(f"VAD 模型:     {vad_model}")
 
     _info("本地 Whisper 听译")
-    transcribe_script = _script_dir / "transcribe_srt_chunked.py"
+    transcribe_script = _script_dir / "tools" / "transcribe_srt_chunked.py"
     if not transcribe_script.is_file():
         _fail(f"找不到听译脚本: {transcribe_script}")
         sys.exit(1)
@@ -321,7 +321,7 @@ def _ensure_translate_api(cfg: Config) -> str:
 
 
 def _translate(ja_srt: str, zh_srt: str, base_url: str, cfg: Config) -> None:
-    translate_script = _script_dir / "translate_srt_ja_to_zh.py"
+    translate_script = _script_dir / "tools" / "translate_srt_ja_to_zh.py"
     if not translate_script.is_file():
         _fail(f"找不到翻译脚本: {translate_script}")
         sys.exit(1)
