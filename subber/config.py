@@ -115,6 +115,19 @@ class WhisperRemote:
 
 
 @dataclass
+class AudioService:
+    host: str = "192.168.1.6"
+    port: int = 8082
+    prefer: bool = True
+    require: bool = True
+
+
+@dataclass
+class ServicesConfig:
+    audio: AudioService = field(default_factory=AudioService)
+
+
+@dataclass
 class WhisperConfig:
     remote: WhisperRemote = field(default_factory=WhisperRemote)
     model: WhisperModel = field(default_factory=WhisperModel)
@@ -144,12 +157,6 @@ class DemucsConfig:
         "fast": DemucsPreset(model="htdemucs", shifts=1, overlap=0.10),
         "best": DemucsPreset(model="htdemucs_ft", shifts=1, overlap=0.25),
     })
-
-
-@dataclass
-class AudioConfig:
-    filter: str = ""
-    upload_format: str = AUTO
 
 
 @dataclass
@@ -248,9 +255,9 @@ class RemotePaths:
 
 @dataclass
 class Config:
+    services: ServicesConfig = field(default_factory=ServicesConfig)
     whisper: WhisperConfig = field(default_factory=WhisperConfig)
     demucs: DemucsConfig = field(default_factory=DemucsConfig)
-    audio: AudioConfig = field(default_factory=AudioConfig)
     translate: TranslateConfig = field(default_factory=TranslateConfig)
     remote_paths: RemotePaths = field(default_factory=RemotePaths)
 
@@ -360,6 +367,25 @@ def _merge_whisper(yaml_section: dict | None) -> WhisperConfig:
     )
 
 
+def _merge_services(raw: dict) -> ServicesConfig:
+    services = raw.get("services") or {}
+    audio = services.get("audio") or {}
+    legacy_whisper = raw.get("whisper") or {}
+    legacy_remote = legacy_whisper.get("remote") or {}
+    default_host = audio.get("host", legacy_remote.get("host", "192.168.1.6"))
+    default_port = int(audio.get("port", legacy_remote.get("port", 8082)))
+    default_prefer = bool(audio.get("prefer", legacy_remote.get("prefer", True)))
+    default_require = bool(audio.get("require", legacy_remote.get("require", True)))
+    return ServicesConfig(
+        audio=AudioService(
+            host=_env_str("AUDIO_SERVICE_HOST", _env_str("WHISPER_REMOTE_HOST", str(default_host))),
+            port=_env_int("AUDIO_SERVICE_PORT", _env_int("WHISPER_REMOTE_PORT", default_port)),
+            prefer=_env_bool("AUDIO_SERVICE_PREFER", _env_bool("WHISPER_REMOTE_PREFER", default_prefer)),
+            require=_env_bool("AUDIO_SERVICE_REQUIRE", _env_bool("WHISPER_REQUIRE_REMOTE", default_require)),
+        )
+    )
+
+
 def _merge_demucs(yaml_section: dict | None) -> DemucsConfig:
     yaml_section = yaml_section or {}
     presets_raw = yaml_section.get("presets") or {}
@@ -400,18 +426,6 @@ def _merge_demucs(yaml_section: dict | None) -> DemucsConfig:
         shifts=_env_int("DEMUCS_SHIFTS", default_shifts),
         overlap=_env_float("DEMUCS_OVERLAP", default_overlap),
         presets=presets,
-    )
-
-
-def _merge_audio(yaml_section: dict | None) -> AudioConfig:
-    if not yaml_section:
-        return AudioConfig()
-    upload_format = _env_str("AUDIO_UPLOAD_FORMAT", yaml_section.get("upload_format", AUTO)).strip().lower()
-    if upload_format not in {AUTO, "wav", "flac"}:
-        upload_format = AUTO
-    return AudioConfig(
-        filter=_env_str("AUDIO_FILTER", yaml_section.get("filter", "")),
-        upload_format=upload_format,
     )
 
 
@@ -519,9 +533,9 @@ def _merge_remote_paths(yaml_section: dict | None) -> RemotePaths:
 def load_config() -> Config:
     raw = _raw_config()
     return Config(
+        services=_merge_services(raw),
         whisper=_merge_whisper(raw.get("whisper")),
         demucs=_merge_demucs(raw.get("demucs")),
-        audio=_merge_audio(raw.get("audio")),
         translate=_merge_translate(raw.get("translate")),
         remote_paths=_merge_remote_paths(raw.get("remote_paths")),
     )

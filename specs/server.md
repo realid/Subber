@@ -16,6 +16,14 @@ Subber 服务端按职责拆成两个外部服务：
 
 任务进度通过 `/{endpoint}/{job_id}/events` 的 SSE 流返回。`/health` 只表示 HTTP 服务存活，`/ready` 返回 GPU、模型缓存、队列和磁盘状态。
 
+## 音频预处理边界
+
+客户端固定使用 `source` 上传策略：音频文件直接上传，视频文件只抽取第一条原始音频流后上传。客户端不做 loudness normalization、降噪、人声增强、重采样、声道转换等音频滤镜处理，也不再支持顶层 `audio` 配置项、`audio.filter`、`AUDIO_FILTER` 或 `AUDIO_UPLOAD_FORMAT`。
+
+需要影响听译效果的音频处理应在音频服务端实现，并通过远端协议参数或服务端配置控制，避免同一批处理在不同客户端机器上得到不同输入。
+
+音频服务收到 source 音频后必须先用 ffmpeg 解码到当前阶段需要的格式：Demucs 阶段解码为模型采样率和声道数的 PCM WAV；非 Demucs 听译阶段解码为 16k mono PCM WAV。
+
 ## GPU 调度
 
 翻译大模型不再部署在音频服务器上，因此 Demucs 和 Whisper 模型允许同时常驻 GPU。

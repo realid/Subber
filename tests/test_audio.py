@@ -8,7 +8,6 @@ from subber.audio import (
     is_vocals_wav,
     prepare_audio,
     prepare_audio_command,
-    upload_format,
     vocals_output_path,
 )
 from subber.config import Config
@@ -28,31 +27,22 @@ class AudioHelpersTest(unittest.TestCase):
         self.assertEqual(str(vocals_output_path("movie.srt")), "movie.vocals.wav")
         self.assertTrue(is_vocals_wav(Path("movie.vocals.wav")))
 
-    def test_upload_format_auto_tracks_demucs(self) -> None:
+    def test_prepare_audio_command_copies_source_audio_stream(self) -> None:
         cfg = Config()
-        cfg.demucs.enable = True
-        cfg.whisper.remote.prefer = True
-        cfg.audio.upload_format = "auto"
-        self.assertEqual(upload_format(cfg), "flac")
+        cmd = prepare_audio_command("in.mp4", "out.mka", cfg)
+        self.assertIn("-map", cmd)
+        self.assertIn("0:a:0", cmd)
+        self.assertIn("copy", cmd)
+        self.assertNotIn("-ar", cmd)
+        self.assertNotIn("-ac", cmd)
 
-        cfg.demucs.enable = False
-        self.assertEqual(upload_format(cfg), "wav")
-
-        cfg.audio.upload_format = "bad-value"
-        self.assertEqual(upload_format(cfg), "wav")
-
-    def test_prepare_audio_command_uses_flac_for_flac_output(self) -> None:
+    def test_prepare_audio_command_does_not_apply_local_audio_filter(self) -> None:
         cfg = Config()
-        cfg.demucs.enable = True
-        cfg.whisper.remote.prefer = True
-        cmd = prepare_audio_command("in.mp4", "out.flac", cfg)
-        self.assertIn("flac", cmd)
-        self.assertIn("48000", cmd)
-        self.assertIn("2", cmd)
+        cmd = prepare_audio_command("in.mp4", "out.wav", cfg)
+        self.assertNotIn("-af", cmd)
 
-    def test_prepare_audio_skips_wav_when_demucs_disabled(self) -> None:
+    def test_prepare_audio_uses_audio_input_directly(self) -> None:
         cfg = Config()
-        cfg.demucs.enable = False
         calls: list[list[str]] = []
         messages: list[str] = []
 
@@ -68,11 +58,8 @@ class AudioHelpersTest(unittest.TestCase):
         self.assertEqual(result, "input.wav")
         self.assertEqual(calls, [])
 
-    def test_prepare_audio_builds_flac_upload_for_demucs(self) -> None:
+    def test_prepare_audio_extracts_source_stream_from_video(self) -> None:
         cfg = Config()
-        cfg.demucs.enable = True
-        cfg.whisper.remote.prefer = True
-        cfg.audio.upload_format = "auto"
         calls: list[list[str]] = []
 
         result = prepare_audio(
@@ -84,8 +71,9 @@ class AudioHelpersTest(unittest.TestCase):
             ok=lambda _msg: None,
         )
 
-        self.assertEqual(result, "out/movie.flac")
-        self.assertEqual(calls[0][-1], "out/movie.flac")
+        self.assertEqual(result, "out/movie.mka")
+        self.assertEqual(calls[0][-1], "out/movie.mka")
+        self.assertIn("copy", calls[0])
 
 
 if __name__ == "__main__":

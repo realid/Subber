@@ -41,17 +41,13 @@ python3 deploy_macos.py 192.168.1.31
 
 ## 配置
 
-所有配置在 `config.yaml`，环境变量优先级更高。部署脚本会自动写入远端 IP 和路径。
+所有配置在 `config.yaml`，环境变量优先级更高。部署脚本会自动写入 `services.audio` 音频服务地址。
 
 CLI 输出默认最大宽度为 `110` 列，可用 `SUBBER_UI_MAX_WIDTH=100` 调整；终端更窄时会按当前终端宽度收缩。
 
 Demucs 可用 `--demucs off|fast|best|custom` 或 `DEMUCS_MODE=off|fast|best|custom` 覆盖。
 
-音频上传可用 `audio.upload_format` 或 `AUDIO_UPLOAD_FORMAT` 控制：
-
-- `auto`: 默认值。启用 Demucs 时上传 48k stereo FLAC，远端再解码成 WAV；关闭 Demucs 时保持 16k mono WAV。
-- `wav`: 保持旧行为，上传 WAV。
-- `flac`: 准备音频时优先上传 FLAC。
+音频上传固定使用 `source` 策略：音频文件直接上传，视频文件只抽取第一条原始音频流后上传；重采样、声道转换、归一化、降噪等处理统一由音频服务端负责。
 
 翻译服务按 OpenAI-compatible Chat Completions provider 接入，客户端优先读取 `translate.api`：
 
@@ -65,7 +61,7 @@ translate:
     ctx: 32768
 ```
 
-只要服务提供 `/v1/models` 和 `/v1/chat/completions`，后端可以是 llama.cpp、vLLM、SGLang 或其他兼容实现。旧的 `translate.remote/model/server` 仍保留给部署脚本和兼容配置使用。
+只要服务提供 `/v1/models` 和 `/v1/chat/completions`，后端可以是 llama.cpp、vLLM、SGLang 或其他兼容实现。
 
 客户端用子命令拆开评估：
 
@@ -82,7 +78,6 @@ translate:
 - `--fail-fast`: 队列中遇到第一个失败就停止。
 - `--dry-run`: 只显示执行计划，不调用远端服务。
 - `--whisper-api URL`: 覆盖远端听译服务，例如 `http://192.168.1.6:8082`。
-- `--audio-upload auto|wav|flac`: 覆盖上传格式。
 - `--translate-api URL`、`--translate-model MODEL`、`--translate-api-key-env ENV`、`--translate-stream on|off`、`--translate-ctx N`: 覆盖 OpenAI-compatible 翻译服务。
 
 VAD 可用 `whisper.quality.profile` 自动选择参数：
@@ -97,11 +92,11 @@ VAD 可用 `whisper.quality.profile` 自动选择参数：
 
 长音频默认启用听译分段，避免整段 Whisper 在后半段上下文漂移。配置在 `whisper.segmentation`：
 
-- `segment_seconds`: 目标段长，默认 `900` 秒。
+- `segment_seconds`: 目标段长，默认 `1800` 秒。
 - `search_window_seconds`: 在目标切点前后寻找静音，默认 `60` 秒。
 - `min_silence_ms`: 最短静音，默认 `700` ms。
 - `silence_threshold_db`: 静音阈值，默认 `-40` dB。
-- `overlap_seconds`: 分段重叠，默认 `30` 秒。
+- `overlap_seconds`: 分段重叠，默认 `20` 秒。
 
 切点会优先落在静音中点；找不到静音才按目标时间硬切。每段独立调用 Whisper，输出时间轴会按段起点合并。
 
@@ -109,4 +104,5 @@ VAD 可用 `whisper.quality.profile` 自动选择参数：
 
 - Python 3.11+
 - ffmpeg
-- 远端: whisper.cpp + llama.cpp + CUDA/NVIDIA GPU
+- 音频远端: faster-whisper + Demucs + CUDA/NVIDIA GPU
+- 翻译远端: OpenAI-compatible `/v1` 服务

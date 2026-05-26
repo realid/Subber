@@ -7,7 +7,7 @@ from typing import Callable
 from .config import Config
 
 VIDEO_EXTS = {"mp4", "m4v", "mov", "mkv", "avi", "webm", "ts", "m2ts"}
-AUDIO_EXTS = {"wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "wma"}
+AUDIO_EXTS = {"wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "wma", "mka"}
 
 
 def detect_input(path: str) -> str | None:
@@ -49,29 +49,10 @@ def srt_has_captions(path: Path) -> bool:
     return "-->" in text
 
 
-def upload_format(cfg: Config) -> str:
-    value = str(cfg.audio.upload_format or "auto").strip().lower()
-    if value == "auto":
-        return "flac" if (cfg.demucs.enable and cfg.whisper.remote.prefer) else "wav"
-    if value in {"flac", "wav"}:
-        return value
-    return "wav"
-
-
 def prepare_audio_command(input_path: str, output_path: str, cfg: Config) -> list[str]:
-    ffmpeg_args: list[str] = []
-    if cfg.audio.filter:
-        ffmpeg_args += ["-af", cfg.audio.filter]
-    fmt = Path(output_path).suffix.lower()
-    if fmt == ".flac":
-        codec = ["-ar", "48000", "-ac", "2", "-c:a", "flac"]
-    elif cfg.demucs.enable and cfg.whisper.remote.prefer:
-        codec = ["-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le"]
-    else:
-        codec = ["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"]
     return [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-stats", "-y", "-nostdin",
-        "-i", input_path, "-vn", *ffmpeg_args, *codec, output_path,
+        "-i", input_path, "-map", "0:a:0", "-vn", "-c:a", "copy", output_path,
     ]
 
 
@@ -85,26 +66,13 @@ def prepare_audio(
     ok: Callable[[str], None],
 ) -> str:
     lower = Path(input_path).suffix.lower()
-    fmt = upload_format(cfg)
-    demucs_enabled = cfg.demucs.enable and cfg.whisper.remote.prefer
 
-    if lower == ".wav" and not demucs_enabled:
-        ok(f"直接使用输入 WAV: {input_path}")
+    if lower.lstrip(".") in AUDIO_EXTS:
+        ok(f"直接使用输入音频: {input_path}")
         return input_path
 
-    if demucs_enabled:
-        if fmt == "flac":
-            upload_path = f"{prefix}.flac"
-            info(f"本地提取: 48k stereo FLAC -> {Path(upload_path).name}")
-        else:
-            upload_path = f"{prefix}.wav"
-            info(f"本地提取: 48k stereo WAV -> {Path(upload_path).name}")
-        run(prepare_audio_command(input_path, upload_path, cfg))
-        ok("高质量音频提取完成")
-        return upload_path
-
-    upload_path = f"{prefix}.wav"
-    info(f"本地提取: 16k mono WAV -> {Path(upload_path).name}")
+    upload_path = f"{prefix}.mka"
+    info(f"本地抽取: 原始音频流 -> {Path(upload_path).name}")
     run(prepare_audio_command(input_path, upload_path, cfg))
-    ok("音频提取完成")
+    ok("原始音频流抽取完成")
     return upload_path

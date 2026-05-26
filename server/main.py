@@ -60,9 +60,17 @@ DEMUCS_PRELOAD = os.getenv("DEMUCS_PRELOAD", "0").strip().lower() in {"1", "true
 WHISPER_PRELOAD = os.getenv("WHISPER_PRELOAD", "0").strip().lower() in {"1", "true", "yes", "on"}
 DEMUCS_PRELOAD_MODEL = os.getenv("DEMUCS_PRELOAD_MODEL", "htdemucs_ft")
 WHISPER_PRELOAD_MODEL = os.getenv("WHISPER_PRELOAD_MODEL", "large-v3")
+JOB_TTL_MINUTES = float(os.getenv("JOB_TTL_MINUTES", "10"))
 
 app = FastAPI(title="Subber Whisper Service", version="2.0")
 _logger = logging.getLogger("subber.whisper_service")
+
+_all_managers: list[JobManager] = []
+
+
+def _register_manager(mgr: JobManager) -> JobManager:
+    _all_managers.append(mgr)
+    return mgr
 
 
 @dataclass
@@ -120,7 +128,7 @@ def query_value(query: dict[str, list[str]], name: str, default: str) -> str:
 
 def safe_audio_ext(value: str) -> str:
     ext = value.strip().lower().lstrip(".")
-    if ext in {"wav", "flac", "mp3", "m4a", "aac", "ogg", "opus", "wma"}:
+    if ext in {"wav", "flac", "mp3", "m4a", "aac", "ogg", "opus", "wma", "mka"}:
         return ext
     return "wav"
 
@@ -170,8 +178,51 @@ def _worker_loop() -> None:
                     job["state"] = "failed"
                     job["error"] = "worker exception"
         finally:
+            with task.mgr.lock:
+                job = task.mgr.jobs.get(task.job_id)
+                if job and "completed_at" not in job:
+                    job["completed_at"] = time.time()
             _worker_running = None
             _job_queue.task_done()
+
+
+def _cleanup_loop() -> None:
+    """Periodically remove expired completed/failed jobs."""
+    if JOB_TTL_MINUTES <= 0:
+        return
+    while True:
+        time.sleep(60)
+        cutoff = time.time() - JOB_TTL_MINUTES * 60
+        for mgr in _all_managers:
+            expired: list[str] = []
+            with mgr.lock:
+                for job_id, job in mgr.jobs.items():
+                    if job.get("state") in {"completed", "failed"}:
+                        ts = job.get("completed_at")
+                        if isinstance(ts, (int, float)) and ts < cutoff:
+                            expired.append(job_id)
+            for job_id in expired:
+                _remove_job(mgr, job_id)
+
+
+def _remove_job(mgr: JobManager, job_id: str) -> None:
+    job_dir = ""
+    with mgr.lock:
+        job = mgr.jobs.pop(job_id, None)
+        if job:
+            job_dir = str(job.get("directory", ""))
+    if job_dir:
+        shutil.rmtree(job_dir, ignore_errors=True)
+    remove_idempotency_key_for_job(job_id)
+    log_event(logging.INFO, "job_expired", job_id=job_id, ttl_minutes=JOB_TTL_MINUTES)
+
+
+def start_cleanup_once() -> None:
+    if JOB_TTL_MINUTES <= 0:
+        return
+    t = threading.Thread(target=_cleanup_loop, name="subber-cleanup", daemon=True)
+    t.start()
+    log_event(logging.INFO, "cleanup_started", ttl_minutes=JOB_TTL_MINUTES)
 
 
 def start_worker_once() -> None:
@@ -366,9 +417,9 @@ def _make_routes(prefix: str, mgr: JobManager,
 
 # ── instantiate managers and routes ──
 
-demucs_mgr = JobManager()
-transcribe_mgr = JobManager()
-pipeline_mgr = JobManager()
+demucs_mgr = _register_manager(JobManager())
+transcribe_mgr = _register_manager(JobManager())
+pipeline_mgr = _register_manager(JobManager())
 
 app.include_router(_make_routes("demucs", demucs_mgr, run_demucs_job, has_result=False, has_audio=True))
 app.include_router(_make_routes("transcribe", transcribe_mgr, run_transcribe_job, has_result=True, has_audio=False))
@@ -406,6 +457,7 @@ def on_startup() -> None:
     ROOT.mkdir(parents=True, exist_ok=True)
     DEMUCS_JOBS.mkdir(parents=True, exist_ok=True)
     start_worker_once()
+    start_cleanup_once()
     preload_models()
 
 

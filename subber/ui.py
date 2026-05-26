@@ -51,8 +51,11 @@ class TerminalUI:
             subtitle = "[dim]多语种视频听译 → 中文字幕[/dim]"
             self.console.print(Panel(f"{title}\n{subtitle}", box=ROUNDED))
         else:
-            self.print(f"[bold]Subber[/bold] [dim]{self.version}[/dim]")
-            self.print("[dim]多语种视频听译 → 中文字幕[/dim]")
+            w = ui_width() - 2
+            print(f"╭{'─' * w}╮")
+            print(f"│ Subber {self.version}{' ' * (w - 8 - len(self.version))}│")
+            print(f"│ 多语种视频听译 → 中文字幕{' ' * (w - 13)}│")
+            print(f"╰{'─' * w}╯")
         print()
 
     def step(self, msg: str, *, number: int | None = None) -> None:

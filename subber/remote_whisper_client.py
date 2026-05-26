@@ -61,7 +61,7 @@ def stage_description(stage: str) -> str:
     return {
         "queued": "",
         "separating": "人声分离 (模型 1/4)",
-        "normalizing": "人声转 16k mono",
+        "normalizing": "音频解码",
         "loading": "加载模型",
         "vad": "VAD 检测",
         "transcribing": "听译",
@@ -153,7 +153,7 @@ def make_progress(console: Console) -> Progress:
         TimeElapsedColumn(),
         TextColumn("elapsed"),
         console=console,
-        transient=False,
+        transient=True,
     )
 
 
@@ -172,10 +172,21 @@ def make_upload_progress(console: Console) -> Progress:
     )
 
 
+def _display_width(s: str) -> int:
+    w = 0
+    for ch in s:
+        w += 2 if '一' <= ch <= '鿿' or '　' <= ch <= '〿' or '＀' <= ch <= '￯' else 1
+    return w
+
+
 def print_section(title: str, number: int) -> None:
     width = ui_width()
-    text = f" {number}. {title} "
-    pad = max(0, width - len(text))
+    if number > 0:
+        text = f" {number}. {title} "
+    else:
+        text = f" {title} "
+    text_width = _display_width(text)
+    pad = max(0, width - text_width)
     left = pad // 2
     right = pad - left
     print(f"{'─' * left}{text}{'─' * right}", file=sys.stderr, flush=True)
@@ -196,13 +207,9 @@ def select_endpoint(job_mode: str, demucs_enable: str) -> str:
     return "transcribe"
 
 
-def build_idempotency_key(audio_sha256: str, endpoint: str, params: dict[str, str]) -> str:
-    fingerprint = {
-        "audio_sha256": audio_sha256,
-        "endpoint": endpoint,
-        "params": params,
-    }
-    key_payload = json.dumps(fingerprint, ensure_ascii=False, sort_keys=True).encode("utf-8")
+def build_idempotency_key(audio_sha256: str, endpoint: str, params: dict[str, object]) -> str:
+    params_payload = json.dumps(params, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    key_payload = f"subber:{endpoint}:{audio_sha256}:{params_payload}".encode("utf-8")
     return hashlib.sha256(key_payload).hexdigest()
 
 
@@ -274,14 +281,15 @@ class TerminalProgress:
         suffix = " done" if done else ""
         if self.total:
             pct = int(max(0, min(100, self.completed * 100 / self.total)))
-            bar_width = max(10, min(24, ui_width() - len(self.label) - 34))
+            label_width = _display_width(self.label)
+            bar_width = max(10, min(24, ui_width() - label_width - 34))
             if self.bytes_mode:
                 rate = self.completed / max(0.001, elapsed)
                 detail = f"{format_bytes(self.completed)}/{format_bytes(self.total)} {format_bytes(rate)}/s"
             else:
                 detail = f"{self.completed}/{self.total}"
-            return f"{self.label:<12} {terminal_bar(pct, bar_width)} {pct:>3}%  {detail}  {elapsed_text}{suffix}"
-        return f"{self.label:<12} running  {elapsed_text}{suffix}"
+            return f"{self.label} {terminal_bar(pct, bar_width)} {pct:>3}%  {detail}  {elapsed_text}{suffix}"
+        return f"{self.label} ...  {elapsed_text}{suffix}"
 
 
 def main() -> int:
@@ -289,8 +297,6 @@ def main() -> int:
     parser.add_argument("base_url")
     parser.add_argument("input_audio", type=Path)
     parser.add_argument("output_srt", type=Path)
-    parser.add_argument("--model", default=os.getenv("WHISPER_MODEL_FILE", "ggml-large-v3.bin"))
-    parser.add_argument("--vad-model", default=os.getenv("VAD_MODEL_FILE", "ggml-silero-v6.2.0.bin"))
     parser.add_argument("--language", default=os.getenv("WHISPER_LANG", "ja"))
     parser.add_argument("--vad-threshold", default=os.getenv("VAD_THRESHOLD", "0.25"))
     parser.add_argument("--vad-min-silence-ms", default=os.getenv("VAD_MIN_SILENCE_MS", "300"))
@@ -303,7 +309,6 @@ def main() -> int:
     parser.add_argument("--segment-min-silence-ms", default=os.getenv("WHISPER_SEGMENT_MIN_SILENCE_MS", "700"))
     parser.add_argument("--segment-silence-threshold-db", default=os.getenv("WHISPER_SEGMENT_SILENCE_THRESHOLD_DB", "-40"))
     parser.add_argument("--segment-overlap-seconds", default=os.getenv("WHISPER_SEGMENT_OVERLAP_SECONDS", "20"))
-    parser.add_argument("--whisper-extra-args", default=os.getenv("WHISPER_EXTRA_ARGS", "-bo 8 -bs 8 -sow -ml 42 -sns"))
     parser.add_argument("--demucs-enable", default=os.getenv("DEMUCS_ENABLE", "1"))
     parser.add_argument("--demucs-model", default=os.getenv("DEMUCS_MODEL", "htdemucs_ft"))
     parser.add_argument("--demucs-shifts", default=os.getenv("DEMUCS_SHIFTS", "1"))
@@ -318,8 +323,6 @@ def main() -> int:
     endpoint = select_endpoint(args.job_mode, args.demucs_enable)
 
     params = {
-        "model": args.model,
-        "vad_model": args.vad_model,
         "language": args.language,
         "vad_threshold": args.vad_threshold,
         "vad_min_silence_ms": args.vad_min_silence_ms,
@@ -332,7 +335,6 @@ def main() -> int:
         "segment_min_silence_ms": args.segment_min_silence_ms,
         "segment_silence_threshold_db": args.segment_silence_threshold_db,
         "segment_overlap_seconds": args.segment_overlap_seconds,
-        "whisper_extra_args": args.whisper_extra_args,
         "demucs_model": args.demucs_model,
         "demucs_shifts": args.demucs_shifts,
         "demucs_overlap": args.demucs_overlap,
@@ -391,6 +393,8 @@ def main() -> int:
 
     try:
         total_bytes = args.input_audio.stat().st_size
+        print_section("远端处理", args.ui_demucs_step)
+        print(f"服务: {url}", flush=True)
         upload_progress = make_upload_progress(console) if console is not None else None
         upload_task = None
         terminal_upload = None if upload_progress is not None else TerminalProgress("上传音频", total=total_bytes, bytes_mode=True)
@@ -474,34 +478,14 @@ def main() -> int:
             client.delete(f"{url}/{endpoint}/{job_id}").raise_for_status()
             return 0
 
-        progress = make_progress(console) if console is not None else None
-        task_id = None
         run_started = time.monotonic()
         first_status_failure: float | None = None
         last_status_warning = 0.0
         demucs_total = demucs_model_total(args.demucs_model) if args.demucs_enable != "0" else 0
-        demucs_header_printed = False
-        demucs_current_index: int | None = None
-        demucs_current_started = 0.0
-        demucs_current_percent = 0
-        demucs_last_plain_bucket: tuple[int, int] | None = None
         stage_progress: TerminalProgress | None = None
         stage_progress_key = ""
-        progress_started = False
         demucs_section_printed = False
         whisper_section_printed = False
-
-        def start_rich_progress() -> None:
-            nonlocal progress_started
-            if progress is not None and not progress_started:
-                progress.start()
-                progress_started = True
-
-        def stop_rich_progress() -> None:
-            nonlocal progress_started
-            if progress is not None and progress_started:
-                progress.stop()
-                progress_started = False
 
         def finish_stage_progress(done: bool = True) -> None:
             nonlocal stage_progress, stage_progress_key
@@ -510,62 +494,23 @@ def main() -> int:
                 stage_progress = None
                 stage_progress_key = ""
 
-        def finish_demucs_line(done: bool = True) -> None:
-            nonlocal demucs_current_index
-            if demucs_current_index is None:
-                return
-            elapsed = format_duration(time.monotonic() - demucs_current_started)
-            pct = 100 if done else demucs_current_percent
-            line = demucs_line(demucs_current_index, pct, elapsed, done=done)
-            if sys.stderr.isatty():
-                sys.stderr.write("\r" + line + "\033[K\n")
-                sys.stderr.flush()
-            else:
-                print(line, flush=True)
-            demucs_current_index = None
-
-        def demucs_line(index: int, percent: int, elapsed: str, *, done: bool = False) -> str:
-            total = max(1, demucs_total)
-            label = f"模型 {index + 1}/{total}"
-            suffix = " done" if done else ""
-            bar_width = max(10, min(24, ui_width() - len(label) - len(elapsed) - 18))
-            return f"{label:<9} {terminal_bar(percent, bar_width)} {percent:>3}%  {elapsed}{suffix}"
-
         def show_demucs(stage: str, percent: int | None) -> None:
-            nonlocal demucs_header_printed, demucs_current_index, demucs_current_started, demucs_current_percent, demucs_last_plain_bucket, demucs_section_printed
+            nonlocal demucs_section_printed, stage_progress, stage_progress_key
             index = demucs_stage_index(stage)
             if index is None:
                 return
-            index = min(index, max(0, demucs_total - 1))
             pct = max(0, min(100, int(percent or 0)))
-            stop_rich_progress()
             if not demucs_section_printed:
-                print_section("人声分离", args.ui_demucs_step)
                 demucs_section_printed = True
-            if not demucs_header_printed:
-                print(f"人声分离 {args.demucs_model}", file=sys.stderr, flush=True)
-                demucs_header_printed = True
-            if demucs_current_index is not None and demucs_current_index != index:
-                finish_demucs_line(done=True)
-            if demucs_current_index is None:
-                demucs_current_index = index
-                demucs_current_started = time.monotonic()
-                demucs_last_plain_bucket = None
-                print(f"模型 {index + 1}/{max(1, demucs_total)} 开始", file=sys.stderr, flush=True)
-            demucs_current_percent = pct
-            elapsed = format_duration(time.monotonic() - demucs_current_started)
-            line = demucs_line(index, pct, elapsed)
-            if sys.stderr.isatty():
-                sys.stderr.write("\r" + line + "\033[K")
-                sys.stderr.flush()
-            else:
-                bucket = (index, pct // 10)
-                if demucs_last_plain_bucket != bucket or pct >= 100:
-                    print(line, flush=True)
-                    demucs_last_plain_bucket = bucket
+            description = "人声分离"
+            if stage_progress is None or stage_progress_key != "demucs":
+                finish_stage_progress(done=True)
+                stage_progress_key = "demucs"
+                stage_progress = TerminalProgress(description, total=100)
+            stage_progress.update(pct, total=100, label=description)
 
         def show_state(state: dict[str, object]) -> str:
-            nonlocal task_id, last_plain_progress, last_plain_heartbeat, stage_progress, stage_progress_key, whisper_section_printed
+            nonlocal last_plain_progress, last_plain_heartbeat, stage_progress, stage_progress_key, whisper_section_printed
             status = str(state["state"])
             stage = str(state.get("stage") or status)
             raw_percent = state.get("percent")
@@ -577,40 +522,30 @@ def main() -> int:
                 finish_stage_progress(done=True)
                 show_demucs(stage, percent)
                 return status
-            finish_demucs_line(done=True)
             if stage == "normalizing" and demucs_total > 0 and not demucs_section_printed:
                 description = "远端音频准备"
             else:
                 description = stage_description(stage)
             if stage == "transcribing":
                 description = segment_description(state, description)
-            if stage in {"loading", "vad", "transcribing"} and not whisper_section_printed:
-                print_section("听译", args.ui_whisper_step)
+            if stage in {"transcribing"} and not whisper_section_printed:
+                finish_stage_progress(done=True)
+                print_section("生成字幕", args.ui_whisper_step)
                 whisper_section_printed = True
-            if progress is not None:
-                start_rich_progress()
-                if task_id is None:
-                    task_id = progress.add_task(description, total=None)
-                if percent is None:
-                    progress.update(task_id, description=f"{description} • 运行中", total=None)
-                else:
-                    progress.update(task_id, completed=percent, total=100, description=description)
+            if stage_progress is None or stage_progress_key != stage:
+                finish_stage_progress(done=True)
+                stage_progress_key = stage
+                stage_progress = TerminalProgress(description, total=100 if percent is not None else None)
+            if percent is None:
+                stage_progress.update(label=description)
             else:
-                if stage_progress is None or stage_progress_key != stage:
-                    finish_stage_progress(done=True)
-                    stage_progress_key = stage
-                    stage_progress = TerminalProgress(description, total=100 if percent is not None else None)
-                if percent is None:
-                    stage_progress.update(label=description)
-                else:
-                    stage_progress.update(percent, total=100, label=description)
+                stage_progress.update(percent, total=100, label=description)
             if status == "completed":
-                if progress is None:
-                    finish_stage_progress(done=True)
+                finish_stage_progress(done=True)
             return status
 
         def poll_status() -> None:
-            nonlocal first_status_failure, last_status_warning, task_id
+            nonlocal first_status_failure, last_status_warning
             while True:
                 try:
                     state_response = client.get(f"{url}/{endpoint}/{job_id}")
@@ -628,7 +563,7 @@ def main() -> int:
                             f"远程听译服务连续 {format_duration(outage)} 无响应: {exc}"
                         ) from exc
                     if outage >= 30:
-                        finish_demucs_line(done=False)
+                        finish_stage_progress(done=False)
                         finish_stage_progress(done=False)
                         if now - last_status_warning >= heartbeat_seconds:
                             elapsed = format_duration(now - run_started)
@@ -701,7 +636,7 @@ def main() -> int:
                         ) from exc
                     delay = sse_reconnect_seconds[min(attempts, len(sse_reconnect_seconds) - 1)]
                     attempts += 1
-                    finish_demucs_line(done=False)
+                    finish_stage_progress(done=False)
                     finish_stage_progress(done=False)
                     elapsed = format_duration(time.monotonic() - run_started)
                     print(
@@ -720,9 +655,7 @@ def main() -> int:
                     print(f"SSE 进度流不可用，回退 {poll_seconds:.0f}s 轮询: {exc}", flush=True)
                 poll_status()
         finally:
-            finish_demucs_line(done=True)
             finish_stage_progress(done=True)
-            stop_rich_progress()
 
         if endpoint in ("transcribe", "pipeline"):
             first_result_failure: float | None = None

@@ -46,7 +46,6 @@ class CliParserTest(unittest.TestCase):
         cfg = Config()
         args = argparse.Namespace(
             demucs="off",
-            audio_upload="flac",
             whisper_api="http://10.0.0.6:18082",
             translate_api="http://10.0.0.6:18081/v1/",
             translate_model="model-x",
@@ -58,9 +57,8 @@ class CliParserTest(unittest.TestCase):
         _apply_cli_overrides(cfg, args)
 
         self.assertFalse(cfg.demucs.enable)
-        self.assertEqual(cfg.audio.upload_format, "flac")
-        self.assertEqual(cfg.whisper.remote.host, "10.0.0.6")
-        self.assertEqual(cfg.whisper.remote.port, 18082)
+        self.assertEqual(cfg.services.audio.host, "10.0.0.6")
+        self.assertEqual(cfg.services.audio.port, 18082)
         self.assertEqual(cfg.translate.api.base_url, "http://10.0.0.6:18081/v1")
         self.assertEqual(cfg.translate.api.model, "model-x")
         self.assertFalse(cfg.translate.api.stream)

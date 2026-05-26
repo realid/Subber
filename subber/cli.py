@@ -60,17 +60,15 @@ def _parse_on_off(value: str) -> bool | None:
 
 def _apply_cli_overrides(cfg: Config, args: argparse.Namespace) -> None:
     _apply_demucs_mode(cfg, getattr(args, "demucs", None))
-    if getattr(args, "audio_upload", None):
-        cfg.audio.upload_format = args.audio_upload
     if getattr(args, "whisper_api", None):
         parsed = urlparse(args.whisper_api)
         if not parsed.hostname or not parsed.port:
             _fail("--whisper-api 需要完整 URL，例如 http://192.168.1.6:8082")
             sys.exit(2)
-        cfg.whisper.remote.host = parsed.hostname
-        cfg.whisper.remote.port = parsed.port
-        cfg.whisper.remote.prefer = True
-        cfg.whisper.remote.require = True
+        cfg.services.audio.host = parsed.hostname
+        cfg.services.audio.port = parsed.port
+        cfg.services.audio.prefer = True
+        cfg.services.audio.require = True
     if getattr(args, "translate_api", None):
         cfg.translate.api.base_url = args.translate_api.rstrip("/")
     if getattr(args, "translate_model", None):
@@ -167,7 +165,7 @@ def _http_get(url: str) -> httpx.Response:
 
 def _whisper_ready(cfg: Config) -> str | None:
     """Check if remote Whisper service is reachable. Returns API URL or None."""
-    url = f"http://{cfg.whisper.remote.host}:{cfg.whisper.remote.port}"
+    url = f"http://{cfg.services.audio.host}:{cfg.services.audio.port}"
     wait_seconds = float(os.getenv("WHISPER_HEALTH_WAIT_SECONDS", "30"))
     deadline = time.monotonic() + wait_seconds
     warned = False
@@ -225,8 +223,6 @@ def _run_remote_whisper(
     args: list[str] = [
         _python_bin(), str(client_script), api_url,
         wav_path, ja_srt_path,
-        "--model", cfg.whisper.model.file,
-        "--vad-model", cfg.whisper.vad.file,
         "--language", cfg.whisper.language,
         "--vad-threshold", str(wq.threshold),
         "--vad-min-silence-ms", str(wq.min_silence_ms),
@@ -248,7 +244,6 @@ def _run_remote_whisper(
         "--job-mode", job_mode,
         "--ui-demucs-step", "2",
         "--ui-whisper-step", "3",
-        "--whisper-extra-args", cfg.whisper.extra_args,
     ]
     _run(args)
 
@@ -419,9 +414,9 @@ def _print_dry_run(
         ("类型", kind),
     ]
     if do_transcribe:
-        rows.append(("听译服务", f"http://{cfg.whisper.remote.host}:{cfg.whisper.remote.port}"))
+        rows.append(("听译服务", f"http://{cfg.services.audio.host}:{cfg.services.audio.port}"))
         rows.append(("Demucs", _demucs_label(cfg) if cfg.demucs.enable else "off"))
-        rows.append(("上传格式", cfg.audio.upload_format))
+        rows.append(("音频上传", "source"))
         rows.append(("日文字幕", ja_srt))
     if do_demucs_only:
         rows.append(("人声音频", str(vocals_output_path(ja_srt))))
@@ -432,12 +427,13 @@ def _print_dry_run(
 
 
 def run_one(task: str, input_path: str, prefix: str, cfg: Config, *, dry_run: bool = False) -> int:
+    _ui.step_index = 0
     p = Path(input_path)
     kind = detect_input(input_path)
     validation_error = _validate_task_input(task, kind, p)
     if validation_error:
         _fail(f"{input_path}: {validation_error}")
-        _fail("支持: 视频 mp4/mov/mkv/avi/webm/ts，音频 wav/mp3/m4a/aac/flac/ogg/opus/wma，字幕 srt。")
+        _fail("支持: 视频 mp4/mov/mkv/avi/webm/ts，音频 wav/mp3/m4a/aac/flac/ogg/opus/wma/mka，字幕 srt。")
         return 1
     assert kind is not None
     if not p.exists():
@@ -464,7 +460,7 @@ def run_one(task: str, input_path: str, prefix: str, cfg: Config, *, dry_run: bo
         return 1
     resolve_whisper_quality(cfg)
 
-    if do_transcribe:
+    if do_transcribe and kind == "video":
         _require_cmd("ffmpeg")
 
     audio_path = f"{prefix}.wav"
@@ -490,9 +486,8 @@ def run_one(task: str, input_path: str, prefix: str, cfg: Config, *, dry_run: bo
         mode = "听译+翻译" if (do_transcribe and do_translate) else ("只听译" if do_transcribe else "只翻译")
     demucs_info = f", Demucs {cfg.demucs.mode}" if (do_transcribe and cfg.demucs.enable) else ", Demucs off"
     _info(f"输入: {Path(input_path).name}  [{kind}, {mode}{demucs_info}]")
-    _info(f"听译: {cfg.whisper.remote.host}:{cfg.whisper.remote.port}  |  "
-          f"翻译: {_translate_api_base_url(cfg)} ({cfg.translate.api.model})  |  "
-          f"模型: {cfg.whisper.model.file}")
+    _info(f"听译: {cfg.services.audio.host}:{cfg.services.audio.port}  |  "
+          f"翻译: {_translate_api_base_url(cfg)} ({cfg.translate.api.model})")
     if do_transcribe:
         _info(f"人声分离: {_demucs_label(cfg)}")
         if vocals_input:
@@ -506,19 +501,15 @@ def run_one(task: str, input_path: str, prefix: str, cfg: Config, *, dry_run: bo
     t_total_start = time.monotonic()
 
     if do_transcribe:
-        _ui.step("音频预处理与上传", number=1)
+        _ui.step("准备音频")
         t0 = time.monotonic()
         remote_ran = False
-        if p.suffix.lower() == ".wav" and (not cfg.demucs.enable or vocals_input):
-            audio_path = input_path
-            _ok(f"直接使用输入 WAV: {input_path}")
-        else:
-            audio_path = prepare_audio(input_path, prefix, cfg, run=_run, info=_info, ok=_ok)
+        audio_path = prepare_audio(input_path, prefix, cfg, run=_run, info=_info, ok=_ok)
+        _ui.step_done(time.monotonic() - t0)
 
-        if cfg.whisper.remote.prefer:
+        if cfg.services.audio.prefer:
             url = _whisper_ready(cfg)
             if url:
-                _ok(f"听译服务已就绪: {url}")
                 _run_remote_whisper(
                     audio_path,
                     ja_srt,
@@ -527,24 +518,22 @@ def run_one(task: str, input_path: str, prefix: str, cfg: Config, *, dry_run: bo
                     job_mode="demucs" if do_demucs_only else "transcribe",
                 )
                 remote_ran = True
-            elif cfg.whisper.remote.require:
+            elif cfg.services.audio.require:
                 _fail(
-                    f"听译服务不可达: http://{cfg.whisper.remote.host}:{cfg.whisper.remote.port}\n"
-                    f"  请先在远程运行部署脚本: python3 deploy_windows.py {cfg.whisper.remote.host}"
+                    f"听译服务不可达: http://{cfg.services.audio.host}:{cfg.services.audio.port}\n"
+                    f"  请先在远程运行部署脚本: python3 deploy_windows.py {cfg.services.audio.host}"
                 )
                 return 1
             else:
                 _warn("远程听译不可达，回退本地。")
-                _ui.step_done(time.monotonic() - t0)
-                _ui.step("听译", number=3)
+                _ui.step("生成字幕", )
                 t0 = time.monotonic()
                 _run_local_whisper(audio_path, ja_srt, cfg)
         else:
             if do_demucs_only:
                 _fail("demucs 任务需要远程听译服务。")
                 return 1
-            _ui.step_done(time.monotonic() - t0)
-            _ui.step("听译", number=3)
+            _ui.step("生成字幕", )
             t0 = time.monotonic()
             _run_local_whisper(audio_path, ja_srt, cfg)
 
@@ -560,7 +549,8 @@ def run_one(task: str, input_path: str, prefix: str, cfg: Config, *, dry_run: bo
             _fail("请先重新听译；当前字幕不能进入翻译。")
             return 1
 
-        _ui.step("翻译中文字幕", number=4)
+        translate_step = 4 if do_transcribe and remote_ran else None
+        _ui.step("翻译字幕", number=translate_step)
         t0 = time.monotonic()
         base_url = _ensure_translate_api(cfg)
         _translate(ja_srt, zh_srt, base_url, cfg)
@@ -593,7 +583,6 @@ def _add_common_options(parser: argparse.ArgumentParser, *, include_translate: b
     parser.add_argument("--fail-fast", action="store_true", help="Stop on first failed input")
     parser.add_argument("--dry-run", action="store_true", help="Print execution plan without running")
     parser.add_argument("--whisper-api", help="Remote Whisper service URL, e.g. http://192.168.1.6:8082")
-    parser.add_argument("--audio-upload", choices=["auto", "wav", "flac"], help="Audio upload format")
     if include_translate:
         parser.add_argument("--translate-api", help="OpenAI-compatible /v1 base URL")
         parser.add_argument("--translate-model", help="OpenAI-compatible model name")

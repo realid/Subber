@@ -144,19 +144,15 @@ def main():
     print("\n[5/6] 更新 config.yaml")
     host = ssh_target.split("@")[-1]
     CONFIG_PATH.write_text(f"""# Subber configuration — auto-populated by deploy_macos.py.
-whisper:
-  remote:
+services:
+  audio:
     host: "{host}"
     port: 8082
     prefer: true
     require: true
-    remote_root: "{whisper_dir}"
-  model:
-    file: "{WHISPER_MODEL_FILE}"
-  vad:
-    file: "{VAD_MODEL_FILE}"
+
+whisper:
   language: "ja"
-  extra_args: "-bo 8 -bs 8 -sow -ml 42 -sns"
   quality:
     profile: "auto"
     threshold: auto
@@ -164,39 +160,30 @@ whisper:
     speech_pad_ms: auto
     duplicate_window_ms: auto
     max_subtitle_seconds: 7
+  segmentation:
+    enable: true
+    segment_seconds: 1800
+    search_window_seconds: 60
+    min_silence_ms: 700
+    silence_threshold_db: -40
+    overlap_seconds: 20
 demucs:
-  enable: true; model: "htdemucs_ft"; shifts: 1; overlap: 0.25
-audio:
-  filter: ""
-  upload_format: "auto"
+  mode: "best"
+  presets:
+    fast:
+      model: "htdemucs"
+      shifts: 1
+      overlap: 0.10
+    best:
+      model: "htdemucs_ft"
+      shifts: 1
+      overlap: 0.25
 translate:
   api:
-    base_url: "http://{host}:8081/v1"
-    model: "{TRANSLATE_MODEL_ALIAS}"
+    base_url: "http://<translate-server>:8081/v1"
+    model: "<model-alias>"
     api_key: "test"
     stream: true
-    ctx: 32768
-  remote:
-    host: "{host}"
-    port: 8081
-    prefer: true
-    require: false
-  model:
-    file: "{TRANSLATE_MODEL_FILE}"
-    alias: "{TRANSLATE_MODEL_ALIAS}"
-  server:
-    host: "127.0.0.1"; port: 8081; ctx: 32768; gpu_layers: "auto"; log: "./translate_server.log"
-  batch:
-    full_text_first: false; sentence_split: true; target_tokens: 8000; input_token_budget: 22528; context_reserve_tokens: 2048; max_batch_size: 80; retry_batch_size: 24
-    max_tokens: "auto"; max_output_tokens: 24576; min_output_tokens: 1024; stream: true
-  dialogue:
-    gap_seconds: 2.0; hard_gap_seconds: 6.0; prev_context_lines: 12; next_context_lines: 6
-  generation:
-    temperature: 0.3; top_p: 0.8; top_k: 20; repeat_penalty: 1.05
-remote_paths:
-  whisper_root: "{whisper_dir}"; models_dir: "{root}/models"
-  demucs_python: "{venv_py}"; demucs_jobs: "{root}/demucs/jobs"
-  translate_start_script: "{ll_dir}/start_translate.sh"; translate_stop_script: "{ll_dir}/stop_translate.sh"
 """, encoding="utf-8")
     ok(f"config.yaml 已更新")
 

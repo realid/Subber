@@ -29,6 +29,17 @@ Subber 客户端按子命令组织工作流，不再用单个 `--stage` 参数�
 - `--translate-api URL` 指向任意 OpenAI-compatible `/v1` 服务。
 - `--translate-model MODEL` 只改变请求模型名，客户端不关心服务背后的具体推理框架。
 
+## 终端 UI
+
+长任务 UI 保留少量大阶段，用于定位当前阻塞点，不把每个内部动作都提升为标题。
+
+- `准备音频`: 客户端阶段。音频输入直接使用源文件；视频输入只抽取 source 音频流。
+- `远端处理`: 远端音频服务阶段。包含上传、输入解码、可选 Demucs 人声分离、可选 vocals 下载。
+- `生成字幕`: 远端或本地听译阶段。包含模型加载、分段识别、合并去重和 SRT 下载。
+- `翻译字幕`: OpenAI-compatible 翻译阶段。
+
+已完成阶段保留摘要，当前阶段显示进度；服务健康检查成功不单独输出“已就绪”提示，避免长任务日志被低价值状态刷屏。
+
 ## Demucs 策略
 
 `run` 和 `transcribe` 都支持 `--demucs off|fast|best|custom`。传入 `.vocals.wav` 时客户端认为音频已经是人声文件，会跳过音频提取和 Demucs，并使用人声分离后的 VAD profile。

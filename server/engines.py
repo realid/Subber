@@ -205,12 +205,39 @@ def separate_vocals(job_id: str, input_path: Path, job_dir: Path, query: dict[st
 
     model = get_demucs_model(model_name)
 
-    log_event(logging.INFO, "demucs_start", job_id=job_id, model=model_name,
-              shifts=str(shifts), overlap=str(overlap), input=str(input_path))
+    demucs_input = job_dir / "demucs.input.wav"
+    log_event(logging.INFO, "demucs_input_decode_start", job_id=job_id, input=str(input_path), output=str(demucs_input),
+              sample_rate=model.samplerate, channels=model.audio_channels)
+    set_job_progress(job_id, "normalizing")
+    code = run_process(
+        job_id,
+        [
+            FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(input_path),
+            "-ar", str(model.samplerate), "-ac", str(model.audio_channels),
+            "-c:a", "pcm_s16le",
+            str(demucs_input),
+        ],
+        "normalizing",
+    )
+    if code != 0:
+        log_event(logging.ERROR, "demucs_input_decode_failed", job_id=job_id, exit_code=code)
+        raise RuntimeError(f"ffmpeg demucs input decode exited with code {code}")
+    demucs_input_meta = validate_audio(
+        job_id, "demucs_input", demucs_input,
+        reference_duration=float(input_meta["duration_seconds"]),
+        require_signal=True,
+    )
+    log_event(logging.INFO, "demucs_input_decode_complete", job_id=job_id, output=str(demucs_input),
+              duration_seconds=demucs_input_meta["duration_seconds"],
+              sample_rate=demucs_input_meta["sample_rate"], channels=demucs_input_meta["channels"],
+              size_bytes=demucs_input.stat().st_size)
 
-    # Load audio directly into GPU memory — no intermediate disk file
-    set_job_progress(job_id, "loading")
-    wav, sr = torchaudio.load(str(input_path))
+    log_event(logging.INFO, "demucs_start", job_id=job_id, model=model_name,
+              shifts=str(shifts), overlap=str(overlap), input=str(demucs_input))
+
+    set_job_progress(job_id, "loading", 0)
+    wav, sr = torchaudio.load(str(demucs_input))
     if sr != model.samplerate:
         wav = torchaudio_F.resample(wav, sr, model.samplerate)
     if wav.shape[0] < model.audio_channels:
@@ -239,14 +266,17 @@ def separate_vocals(job_id: str, input_path: Path, job_dir: Path, query: dict[st
 
     _orig_tqdm = tqdm.tqdm
     _job_id_cell = job_id
-    _stage_cell = ["separating"]
+    _model_total = len(model.models) if isinstance(model, demucs_apply.BagOfModels) else 1
+    _model_index = 0
 
     class _ProgressTqdm(_orig_tqdm):
         def update(self, n: int = 1) -> None:
             super().update(n)
             if self.total and self.total > 0:
-                pct = int(self.last_print_n / self.total * 100)
-                set_job_progress(_job_id_cell, _stage_cell[0], pct)
+                base = _model_index * 100 / _model_total
+                span = 100 / _model_total
+                pct = int(base + (self.last_print_n / self.total) * span)
+                set_job_progress(_job_id_cell, "separating", min(pct, 99))
 
     tqdm.tqdm = _ProgressTqdm
 
@@ -254,15 +284,13 @@ def separate_vocals(job_id: str, input_path: Path, job_dir: Path, query: dict[st
         if isinstance(model, demucs_apply.BagOfModels):
             estimates = 0.0
             for i, (sub_model, weights) in enumerate(zip(model.models, model.weights)):
-                stage = f"separating_{i}" if i > 0 else "separating"
-                _stage_cell[0] = stage
-                set_job_progress(job_id, stage, 0)
+                _model_index = i
                 out = demucs_apply.apply_model(sub_model, wav[None], device="cuda",
                                                shifts=shifts, overlap=overlap, split=True, progress=True)
                 for k, w in enumerate(weights):
                     out[:, k, :, :] *= w
                 estimates = estimates + out
-                set_job_progress(job_id, stage, 100)
+            set_job_progress(job_id, "separating", 100)
         else:
             estimates = demucs_apply.apply_model(model, wav[None], device="cuda",
                                                  shifts=shifts, overlap=overlap, split=True, progress=True)
@@ -404,6 +432,7 @@ def transcribe_audio(
     def transcribe_one(input_file: Path, offset_s: float, progress_base: float, progress_span: float) -> tuple[list[_Subtitle], Any]:
         fw_segments, fw_info = model.transcribe(
             str(input_file), language=language, beam_size=8, best_of=8,
+            temperature=[0.0],
             vad_filter=True,
             vad_parameters=vad_parameters,
             word_timestamps=True,
