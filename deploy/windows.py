@@ -18,10 +18,6 @@ from pathlib import Path
 
 # ── constants ───────────────────────────────────────────────────────
 
-LLAMA_RELEASE = "b4783"
-TRANSLATE_MODEL_FILE = "Sakura-Galtransl-14B-v3.8-Q4_K_M.gguf"
-TRANSLATE_MODEL_REPO = "SakuraLLM/Sakura-GalTransl-14B-v3.8"
-TRANSLATE_MODEL_ALIAS = "sakura-galtransl-14b"
 DEMUCS_MODEL_NAME = "htdemucs_ft"
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -141,32 +137,6 @@ def ensure_whisper(ssh_target: str, root: str) -> str:
     ok(f"faster-whisper 模型: {model_dir}")
     return model_dir
 
-def ensure_llama(ssh_target: str, root: str) -> str:
-    models = f"{root}/models"
-    found = _ps_runcode(ssh_target, "$p=Get-Command llama-server -ErrorAction SilentlyContinue;if($p){Write-Output $p.Source}").strip()
-    if found:
-        server = found.replace("\\", "/")
-    else:
-        server = f"{root}/llama/bin/llama-server.exe"
-        if not _check_exists(ssh_target, server):
-            info(f"下载 llama.cpp {LLAMA_RELEASE} CUDA ...")
-            url = f"https://github.com/ggerganov/llama.cpp/releases/download/{LLAMA_RELEASE}/llama-{LLAMA_RELEASE}-bin-win-cuda-cu13-x64.zip"
-            _ps_stream(ssh_target, f"""$ProgressPreference='SilentlyContinue'
-$dir='{root}/llama'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
-Invoke-WebRequest -Uri '{url}' -OutFile '{root}/llama-cuda.zip'{_iwr_proxy()}
-Expand-Archive -Path '{root}/llama-cuda.zip' -DestinationPath $dir -Force
-Remove-Item '{root}/llama-cuda.zip'
-Write-Output 'OK'""")
-    ok(f"llama-server: {server}")
-
-    model_path = f"{models}/{TRANSLATE_MODEL_FILE}"
-    if not _check_exists(ssh_target, model_path):
-        info(f"下载 {TRANSLATE_MODEL_FILE} (~10 GB) ...")
-        if _ps_stream(ssh_target, f"{_proxy_env()}$env:PYTHONIOENCODING='utf-8';hf download {TRANSLATE_MODEL_REPO} {TRANSLATE_MODEL_FILE} --local-dir {models}") != 0:
-            die(f"翻译模型下载失败")
-    ok(f"翻译模型: {model_path}")
-    return server
-
 def ensure_demucs(ssh_target: str, root: str) -> str:
     venv_python = f"{root}/demucs/.venv/Scripts/python.exe"
     model_ok = _check_exists(ssh_target, f"{root}/demucs/.cache/torch/hub/checkpoints/{DEMUCS_MODEL_NAME}.pt")
@@ -196,19 +166,17 @@ Write-Output 'OK'""") != 0:
     ok(f"Demucs: {venv_python}")
     return venv_python
 
-def deploy_scripts(ssh_target: str, root: str, venv_python: str, llama_server_path: str) -> None:
-    """SCP service files and generate start scripts with correct paths."""
+def deploy_scripts(ssh_target: str, root: str, venv_python: str) -> None:
+    """SCP service files to remote."""
     whisper_dir = f"{root}/whisper"
     server_dir = f"{whisper_dir}/server"
     _ps_runcode(ssh_target, f"New-Item -ItemType Directory -Force -Path '{server_dir}' | Out-Null")
 
-    # SCP server package
     for mod in ["__init__.py", "main.py", "jobs.py", "audio.py", "engines.py"]:
         src = PROJECT_DIR / "server" / mod
         if src.exists():
             _scp(src, ssh_target, f"{server_dir}/{mod}")
 
-    # SCP tools
     for script in ["transcribe_srt_chunked.py"]:
         src = PROJECT_DIR / "tools" / script
         if src.exists():
@@ -216,63 +184,48 @@ def deploy_scripts(ssh_target: str, root: str, venv_python: str, llama_server_pa
 
     ok("server/ + tools → 远端")
 
-    # Generate start_whisper_service.ps1 — runs python -m server.main
-    log = f"{whisper_dir}/whisper_service.log"
-    start_ps1 = f"{whisper_dir}/start_whisper_service.ps1"
-    _ps_stream(ssh_target, f"""@"
-`$ErrorActionPreference = 'Stop'
-`$root = '{whisper_dir}'
-`$python = '{venv_python}'
-`$existing = Get-CimInstance Win32_Process | Where-Object {{ (`$_.Name -like 'python*.exe') -and (`$_.CommandLine -like '*server.main*') }}
-if (`$existing) {{ exit 0 }}
-`$run = Join-Path `$root 'run_whisper_service.ps1'
-@"
-`$env:PYTHONIOENCODING = 'utf-8'
-& '`$python' -m server.main *> '{log}'
-"@ | Set-Content -Encoding UTF8 `$run
-`$cmd = \\\"powershell.exe -NoProfile -ExecutionPolicy Bypass -File `$run\\\"
-`$result = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = `$cmd; CurrentDirectory = `$root }}
-if (`$result.ReturnValue -ne 0) {{ throw \\\"failed: `$(`$result.ReturnValue)\\\" }}
-Write-Host \\\"started pid `$(`$result.ProcessId)\\\"
-"@ | Set-Content -Encoding UTF8 '{start_ps1}'
-Write-Output 'OK'""")
-    ok("Whisper 启动脚本已部署")
 
-    # Generate translate start/stop scripts
-    ll_dir = f"{root}/llama"
-    _ps_runcode(ssh_target, f"New-Item -ItemType Directory -Force -Path '{ll_dir}' | Out-Null")
-    model_path = f"{root}/models/{TRANSLATE_MODEL_FILE}"
-    tlog = f"{ll_dir}/translate_server.log"
-    start_t = f"{ll_dir}/start_translate.ps1"
-    stop_t = f"{ll_dir}/stop_translate.ps1"
+def ensure_nssm(ssh_target: str) -> str:
+    """Install NSSM via winget if not present."""
+    found = _ps_runcode(ssh_target, "$p=Get-Command nssm -ErrorAction SilentlyContinue;if($p){Write-Output $p.Source}").strip()
+    if found:
+        ok(f"nssm: {found}")
+        return "nssm"
+    info("安装 NSSM (winget) ...")
+    _ps_stream(ssh_target, "winget install --id NSSM.NSSM --accept-package-agreements --accept-source-agreements")
+    ok("nssm 已安装")
+    return "nssm"
 
-    _ps_stream(ssh_target, f"""@"
-`$env:PYTHONIOENCODING = 'utf-8'
-& '{llama_server_path}' -m '{model_path}' --host 0.0.0.0 --port 8081 --alias {TRANSLATE_MODEL_ALIAS} --ctx-size 32768 --n-gpu-layers 99 --log-disable *> '{tlog}'
-"@ | Set-Content -Encoding UTF8 '{start_t}'
-@"
-`$procs = Get-CimInstance Win32_Process | Where-Object {{ (`$_.Name -like 'llama-server*') -and (`$_.CommandLine -like '*--port 8081*') }}
-if (`$procs) {{ `$procs | ForEach-Object {{ Stop-Process -Id `$_.ProcessId -Force }} }}
-"@ | Set-Content -Encoding UTF8 '{stop_t}'
-Write-Output 'OK'""")
-    ok("翻译启动/停止脚本已部署")
 
-def register_tasks(ssh_target: str, root: str) -> None:
+def install_services(ssh_target: str, root: str, venv_python: str) -> None:
+    """Install Whisper Windows service via NSSM (auto-start, auto-restart on crash)."""
     whisper_dir = f"{root}/whisper"
-    translate_dir = f"{root}/llama"
-    for task_name, script in [("KotobaWhisper", f"{whisper_dir}/start_whisper_service.ps1"),
-                               ("KotobaTranslate", f"{translate_dir}/start_translate.ps1")]:
-        result = _ps_runcode(ssh_target, f"""$exists = Get-ScheduledTask -TaskName '{task_name}' -ErrorAction SilentlyContinue
-if ($exists) {{ Write-Output 'exists' }} else {{
-    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -File "{script}"'
-    $trigger = New-ScheduledTaskTrigger -AtStartup
-    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    Register-ScheduledTask -TaskName '{task_name}' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-    Write-Output 'created'
-}}""").strip()
-        if "exists" in result: ok(f"计划任务: {task_name}")
-        else: ok(f"计划任务已创建: {task_name}")
+
+    # Remove old scheduled tasks if they exist
+    _ps_runcode(ssh_target, "Get-ScheduledTask -TaskName 'KotobaWhisper','KotobaTranslate' -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:`$false")
+
+    services = [
+        ("KotobaWhisper", venv_python, "-m server.main", whisper_dir, f"{whisper_dir}/whisper_service.log"),
+    ]
+    for svc_name, exe, args, work_dir, log_path in services:
+        cmd = (f"nssm install {svc_name} '{exe}' {args}; "
+               f"nssm set {svc_name} AppDirectory '{work_dir}'; "
+               f"nssm set {svc_name} AppStdout '{log_path}'; "
+               f"nssm set {svc_name} AppStderr '{log_path}'; "
+               f"nssm set {svc_name} AppRotateFiles 1; "
+               f"nssm set {svc_name} AppRotateBytes 10485760; "
+               f"nssm set {svc_name} Start SERVICE_AUTO_START; "
+               f"Write-Output 'OK'")
+        result = _ps_runcode(ssh_target, cmd).strip()
+        if "OK" in result:
+            ok(f"服务: {svc_name}")
+        else:
+            _ps_runcode(ssh_target,
+                        f"nssm set {svc_name} Application '{exe}'; "
+                        f"nssm set {svc_name} AppParameters '{args}'; "
+                        f"nssm set {svc_name} AppDirectory '{work_dir}'; "
+                        f"Write-Output 'OK'")
+            ok(f"服务已更新: {svc_name}")
 
 def update_config(host: str, root: str) -> None:
     whisper_root = f"{root}/whisper"
@@ -371,8 +324,6 @@ remote_paths:
   models_dir: "{models_dir}"
   demucs_python: "{demucs_python}"
   demucs_jobs: "{root}/demucs/jobs"
-  translate_start_script: "{root}/llama/start_translate.ps1"
-  translate_stop_script: "{root}/llama/stop_translate.ps1"
 """, encoding="utf-8")
     ok(f"config.yaml 已更新: {CONFIG_PATH}")
 
@@ -408,44 +359,47 @@ def main():
     print("\n[2/7] 安装 faster-whisper 模型")
     ensure_whisper(ssh_target, root)
 
-    # 3. Llama
-    print("\n[3/7] 安装 llama.cpp + 翻译模型")
-    llama_server = ensure_llama(ssh_target, root)
-
-    # 4. Demucs
-    print("\n[4/7] 安装 Demucs 人声分离")
+    # 3. Demucs
+    print("\n[3/7] 安装 Demucs 人声分离")
     venv_python = ensure_demucs(ssh_target, root)
 
-    # 5. Scripts + tasks
-    print("\n[5/7] 部署服务脚本 + 计划任务")
-    deploy_scripts(ssh_target, root, venv_python, llama_server)
-    register_tasks(ssh_target, root)
+    # 4. SCP + NSSM
+    print("\n[4/7] 部署服务代码 + NSSM")
+    deploy_scripts(ssh_target, root, venv_python)
+    ensure_nssm(ssh_target)
+
+    # 5. Services
+    print("\n[5/7] 安装 Windows 服务")
+    install_services(ssh_target, root, venv_python)
 
     # 6. Config
-    print("\n[6/8] 更新 config.yaml")
+    print("\n[6/7] 更新 config.yaml")
     update_config(ssh_target.split("@")[-1], root)
 
-    # 7. Firewall
-    print("\n[7/8] 配置 Windows 防火墙")
-    for port, name in [(8082, "Subber Whisper 8082"), (8081, "Subber Translate 8081")]:
+    # 7. Firewall + Start
+    print("\n[7/7] 防火墙 + 启动服务")
+    for port, name in [(8082, "Subber Whisper 8082")]:
         result = _ps_runcode(ssh_target, f"""$rule = Get-NetFirewallRule -DisplayName '{name}' -ErrorAction SilentlyContinue
 if ($rule) {{ Write-Output 'exists' }} else {{
     New-NetFirewallRule -DisplayName '{name}' -Direction Inbound -Protocol TCP -LocalPort {port} -Action Allow | Out-Null
     Write-Output 'created'
 }}""").strip()
-        if "exists" in result: ok(f"防火墙规则: {name}")
-        else: ok(f"防火墙规则已创建: {name}")
+        if "exists" in result: ok(f"防火墙: {name}")
+        else: ok(f"防火墙已创建: {name}")
 
-    # 8. Start services
-    print("\n[8/8] 启动服务")
-    _ps_runcode(ssh_target, "schtasks /run /tn KotobaWhisper; schtasks /run /tn KotobaTranslate; Write-Output 'OK'")
+    _ps_runcode(ssh_target, "nssm start KotobaWhisper 2>$null; Write-Output 'OK'")
     ok("服务已启动")
 
     host = ssh_target.split("@")[-1]
     print(f"\n--- 部署完成 ---")
     print(f"Whisper:  http://{host}:8082")
-    print(f"Translate: http://{host}:8081")
-    print(f"Config:   {CONFIG_PATH}")
+    print(f"Config:  {CONFIG_PATH}")
+    print(f"\n远端管理: ssh {ssh_target}")
+    print(f"  启动: nssm start KotobaWhisper")
+    print(f"  停止: nssm stop KotobaWhisper")
+    print(f"  状态: nssm status KotobaWhisper")
+    print(f"  停止: nssm stop KotobaWhisper")
+    print(f"  状态: nssm status KotobaWhisper")
     return 0
 
 ssh_target = ""

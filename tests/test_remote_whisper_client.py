@@ -1,6 +1,11 @@
 import unittest
 
-from subber.remote_whisper_client import format_clock, segment_description
+from subber.remote_whisper_client import (
+    build_idempotency_key,
+    format_clock,
+    segment_description,
+    select_endpoint,
+)
 
 
 class RemoteWhisperClientTest(unittest.TestCase):
@@ -25,6 +30,20 @@ class RemoteWhisperClientTest(unittest.TestCase):
     def test_segment_description_ignores_single_segment(self) -> None:
         state = {"segment_index": 1, "segment_total": 1}
         self.assertEqual(segment_description(state, "听译"), "听译")
+
+    def test_select_endpoint(self) -> None:
+        self.assertEqual(select_endpoint("demucs", "1"), "demucs")
+        self.assertEqual(select_endpoint("transcribe", "1"), "pipeline")
+        self.assertEqual(select_endpoint("transcribe", "0"), "transcribe")
+        self.assertEqual(select_endpoint("transcribe", "off"), "transcribe")
+
+    def test_idempotency_key_includes_endpoint_and_params(self) -> None:
+        base = build_idempotency_key("abc", "pipeline", {"vad_threshold": "0.25"})
+        changed_endpoint = build_idempotency_key("abc", "transcribe", {"vad_threshold": "0.25"})
+        changed_param = build_idempotency_key("abc", "pipeline", {"vad_threshold": "0.30"})
+
+        self.assertNotEqual(base, changed_endpoint)
+        self.assertNotEqual(base, changed_param)
 
 
 if __name__ == "__main__":

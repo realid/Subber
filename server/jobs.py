@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import threading
-import time
 from typing import Any
 
 import torch
@@ -21,18 +19,24 @@ _model_cache_lock = threading.Lock()
 
 
 def cached_model(key: str, loader):
-    """Return cached model if available, otherwise load and cache.
-    Evicts previously cached models to keep at most one model in GPU memory."""
+    """返回常驻模型；同一音频服务器上允许 Demucs 和 Whisper 同时缓存。"""
     with _model_cache_lock:
         if key in _model_cache:
             return _model_cache[key]
-    model = loader()
-    with _model_cache_lock:
-        for old_key in list(_model_cache):
-            del _model_cache[old_key]
-        torch.cuda.empty_cache()
+        model = loader()
         _model_cache[key] = model
     return model
+
+
+def model_cache_keys() -> list[str]:
+    with _model_cache_lock:
+        return sorted(_model_cache)
+
+
+def clear_model_cache() -> None:
+    with _model_cache_lock:
+        _model_cache.clear()
+    torch.cuda.empty_cache()
 
 
 # ── idempotency keys ──

@@ -14,7 +14,7 @@ import asyncio
 import json
 import logging
 import os
-import re
+import queue
 import shutil
 import subprocess
 import sys
@@ -22,29 +22,30 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
+import torch
 import uvicorn
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 
-from .audio import FFMPEG, FFPROBE, srt_has_captions
-from .engines import run_demucs_job, run_pipeline_job, run_transcribe_job
+from .engines import (
+    preload_demucs_model,
+    preload_whisper_model,
+    run_demucs_job,
+    run_pipeline_job,
+    run_transcribe_job,
+)
 from .jobs import (
     JobManager,
     _job_keys_lock,
     _thread_mgr,
-    cached_model,
-    current_mgr,
-    get_job_snapshot,
-    job_public,
     log_event,
     lookup_idempotency_key,
+    model_cache_keys,
     register_idempotency_key,
     remove_idempotency_key_for_job,
-    require_job_snapshot,
-    set_job_progress,
 )
 
 # ── env vars ──
@@ -55,9 +56,31 @@ ROOT = Path(os.getenv("WHISPER_SERVICE_JOBS", r"D:\ai\whisper\service_jobs"))
 DEMUCS_JOBS = Path(os.getenv("DEMUCS_JOBS", r"D:\ai\demucs\jobs"))
 SSE_STATUS_INTERVAL_SECONDS = float(os.getenv("SSE_STATUS_INTERVAL_SECONDS", "0.5"))
 SSE_KEEPALIVE_SECONDS = float(os.getenv("SSE_KEEPALIVE_SECONDS", "10"))
+DEMUCS_PRELOAD = os.getenv("DEMUCS_PRELOAD", "0").strip().lower() in {"1", "true", "yes", "on"}
+WHISPER_PRELOAD = os.getenv("WHISPER_PRELOAD", "0").strip().lower() in {"1", "true", "yes", "on"}
+DEMUCS_PRELOAD_MODEL = os.getenv("DEMUCS_PRELOAD_MODEL", "htdemucs_ft")
+WHISPER_PRELOAD_MODEL = os.getenv("WHISPER_PRELOAD_MODEL", "large-v3")
 
 app = FastAPI(title="Subber Whisper Service", version="2.0")
 _logger = logging.getLogger("subber.whisper_service")
+
+
+@dataclass
+class JobTask:
+    prefix: str
+    mgr: JobManager
+    job_id: str
+    input_path: Path
+    job_dir: Path
+    query: dict[str, list[str]]
+    run_fn: Callable[[str, Path, Path, dict], None]
+
+
+_job_queue: queue.Queue[JobTask] = queue.Queue()
+_worker_lock = threading.Lock()
+_worker_started = False
+_worker_running: str | None = None
+_worker_thread: threading.Thread | None = None
 
 
 # ── logging ──
@@ -100,6 +123,77 @@ def safe_audio_ext(value: str) -> str:
     if ext in {"wav", "flac", "mp3", "m4a", "aac", "ogg", "opus", "wma"}:
         return ext
     return "wav"
+
+
+# ── worker queue ──
+
+def queue_snapshot() -> dict[str, object]:
+    return {
+        "pending": _job_queue.qsize(),
+        "running": _worker_running,
+        "worker_started": _worker_started,
+    }
+
+
+def enqueue_job(task: JobTask) -> None:
+    with task.mgr.lock:
+        job = task.mgr.jobs.get(task.job_id)
+        if job:
+            job["state"] = "queued"
+            job["stage"] = "queued"
+            job["percent"] = None
+    _job_queue.put(task)
+    log_event(logging.INFO, "job_enqueued", job_id=task.job_id, prefix=task.prefix,
+              pending=_job_queue.qsize())
+
+
+def _worker_loop() -> None:
+    global _worker_running
+    while True:
+        task = _job_queue.get()
+        _worker_running = task.job_id
+        try:
+            _thread_mgr.mgr = task.mgr
+            with task.mgr.lock:
+                job = task.mgr.jobs.get(task.job_id)
+                if not job or job["state"] == "cancelled":
+                    continue
+                job["state"] = "running"
+            log_event(logging.INFO, "job_dequeued", job_id=task.job_id, prefix=task.prefix,
+                      pending=_job_queue.qsize())
+            task.run_fn(task.job_id, task.input_path, task.job_dir, task.query)
+        except Exception as exc:
+            log_event(logging.ERROR, "worker_exception", job_id=task.job_id, error=str(exc))
+            with task.mgr.lock:
+                job = task.mgr.jobs.get(task.job_id)
+                if job and job["state"] != "cancelled":
+                    job["state"] = "failed"
+                    job["error"] = "worker exception"
+        finally:
+            _worker_running = None
+            _job_queue.task_done()
+
+
+def start_worker_once() -> None:
+    global _worker_started, _worker_thread
+    with _worker_lock:
+        if _worker_started:
+            return
+        _worker_thread = threading.Thread(target=_worker_loop, name="subber-gpu-worker", daemon=True)
+        _worker_thread.start()
+        _worker_started = True
+    log_event(logging.INFO, "worker_started")
+
+
+def preload_models() -> None:
+    if DEMUCS_PRELOAD:
+        log_event(logging.INFO, "preload_start", model=f"demucs:{DEMUCS_PRELOAD_MODEL}")
+        preload_demucs_model(DEMUCS_PRELOAD_MODEL)
+        log_event(logging.INFO, "preload_complete", model=f"demucs:{DEMUCS_PRELOAD_MODEL}")
+    if WHISPER_PRELOAD:
+        log_event(logging.INFO, "preload_start", model=f"whisper:{WHISPER_PRELOAD_MODEL}")
+        preload_whisper_model(WHISPER_PRELOAD_MODEL)
+        log_event(logging.INFO, "preload_complete", model=f"whisper:{WHISPER_PRELOAD_MODEL}")
 
 
 # ── shared upload ──
@@ -177,11 +271,7 @@ def _make_routes(prefix: str, mgr: JobManager,
         log_event(logging.INFO, "job_created", job_id=job_id, prefix=prefix, idem_key=idem_key,
                   input=str(input_path), input_size_bytes=input_path.stat().st_size, output=str(output_path))
 
-        def _runner():
-            _thread_mgr.mgr = mgr
-            run_fn(job_id, input_path, job_base / job_id, query)
-
-        threading.Thread(target=_runner, daemon=True).start()
+        enqueue_job(JobTask(prefix, mgr, job_id, input_path, job_base / job_id, query, run_fn))
         return {"id": job_id, "state": "queued"}
 
     @router.get("/{job_id}")
@@ -289,6 +379,34 @@ app.include_router(_make_routes("jobs", pipeline_mgr, run_pipeline_job, has_resu
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok", "service": "whisper"}
+
+
+@app.get("/ready")
+def ready() -> dict[str, object]:
+    disk = shutil.disk_usage(ROOT)
+    return {
+        "status": "ready" if _worker_started else "starting",
+        "service": "whisper",
+        "gpu": {
+            "cuda": torch.cuda.is_available(),
+            "device_count": torch.cuda.device_count() if torch.cuda.is_available() else 0,
+        },
+        "models": model_cache_keys(),
+        "queue": queue_snapshot(),
+        "disk": {
+            "root": str(ROOT),
+            "free_bytes": disk.free,
+            "total_bytes": disk.total,
+        },
+    }
+
+
+@app.on_event("startup")
+def on_startup() -> None:
+    ROOT.mkdir(parents=True, exist_ok=True)
+    DEMUCS_JOBS.mkdir(parents=True, exist_ok=True)
+    start_worker_once()
+    preload_models()
 
 
 def main() -> None:

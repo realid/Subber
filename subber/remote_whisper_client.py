@@ -188,6 +188,24 @@ def default_audio_output(output_srt: Path) -> Path:
     return output_srt.with_suffix(".vocals.wav")
 
 
+def select_endpoint(job_mode: str, demucs_enable: str) -> str:
+    if job_mode == "demucs":
+        return "demucs"
+    if demucs_enable.strip().lower() not in {"0", "false", "no", "off"}:
+        return "pipeline"
+    return "transcribe"
+
+
+def build_idempotency_key(audio_sha256: str, endpoint: str, params: dict[str, str]) -> str:
+    fingerprint = {
+        "audio_sha256": audio_sha256,
+        "endpoint": endpoint,
+        "params": params,
+    }
+    key_payload = json.dumps(fingerprint, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(key_payload).hexdigest()
+
+
 def format_bytes(value: float) -> str:
     units = ["B", "KB", "MB", "GB", "TB"]
     size = float(value)
@@ -297,13 +315,7 @@ def main() -> int:
     parser.add_argument("--ui-whisper-step", type=int, default=3)
     args = parser.parse_args()
 
-    # Map old job_mode + demucs_enable to new endpoint prefix
-    if endpoint == "demucs":
-        endpoint = "demucs"
-    elif args.demucs_enable != "0":
-        endpoint = "pipeline"
-    else:
-        endpoint = "transcribe"
+    endpoint = select_endpoint(args.job_mode, args.demucs_enable)
 
     params = {
         "model": args.model,
@@ -326,12 +338,12 @@ def main() -> int:
         "demucs_overlap": args.demucs_overlap,
         "input_ext": args.input_audio.suffix.lstrip(".").lower() or "wav",
     }
-    # Compute audio hash for idempotent reconnection
+    # 音频和参数共同组成幂等 key，避免同一音频换参数后复用旧结果。
     audio_hash = hashlib.sha256()
     with open(args.input_audio, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             audio_hash.update(chunk)
-    params["key"] = audio_hash.hexdigest()
+    params["key"] = build_idempotency_key(audio_hash.hexdigest(), endpoint, params)
 
     url = args.base_url.rstrip("/")
     client = httpx.Client(trust_env=False, timeout=httpx.Timeout(30, read=None, write=120, pool=30))

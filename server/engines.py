@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +36,7 @@ from .jobs import (
     set_job_progress,
     _thread_mgr,
 )
+from .segmentation import AudioSegment, build_segments, detect_silence_ranges
 
 
 # ── query helpers (shared with main module) ──
@@ -146,6 +148,20 @@ def _write_srt(subs: list[_Subtitle], path: Path) -> None:
 
 # ── Demucs engine ──
 
+def get_demucs_model(model_name: str):
+    def _load_demucs(name: str):
+        m = demucs_pretrained.get_model(name)
+        m.to("cuda")
+        m.eval()
+        return m
+
+    return cached_model(f"demucs:{model_name}", lambda: _load_demucs(model_name))
+
+
+def preload_demucs_model(model_name: str) -> None:
+    get_demucs_model(model_name)
+
+
 def separate_vocals(job_id: str, input_path: Path, job_dir: Path, query: dict[str, list[str]]) -> Path:
     mgr = current_mgr()
     input_meta = validate_audio(job_id, "input", input_path)
@@ -187,13 +203,7 @@ def separate_vocals(job_id: str, input_path: Path, job_dir: Path, query: dict[st
     shifts = int(_query_value(query, "demucs_shifts", "1"))
     overlap = float(_query_value(query, "demucs_overlap", "0.25"))
 
-    def _load_demucs(name: str):
-        m = demucs_pretrained.get_model(name)
-        m.to("cuda")
-        m.eval()
-        return m
-
-    model = cached_model(f"demucs:{model_name}", lambda: _load_demucs(model_name))
+    model = get_demucs_model(model_name)
 
     log_event(logging.INFO, "demucs_start", job_id=job_id, model=model_name,
               shifts=str(shifts), overlap=str(overlap), input=str(input_path))
@@ -292,6 +302,74 @@ def separate_vocals(job_id: str, input_path: Path, job_dir: Path, query: dict[st
 
 # ── Whisper engine ──
 
+def resolve_whisper_model(name: str) -> str:
+    model_dir = os.getenv("WHISPER_MODEL_DIR", r"D:\ai\models")
+    local_path = Path(model_dir) / f"faster-whisper-{name}"
+    return str(local_path) if local_path.is_dir() else name
+
+
+def get_whisper_model(model_name: str):
+    whisper_model = resolve_whisper_model(model_name)
+
+    def _load_whisper(path_or_name: str):
+        return WhisperModel(path_or_name, device="cuda", compute_type="float16")
+
+    return cached_model(f"whisper:{whisper_model}", lambda: _load_whisper(whisper_model))
+
+
+def preload_whisper_model(model_name: str) -> None:
+    get_whisper_model(model_name)
+
+
+def _set_transcribe_segment(
+    job_id: str,
+    *,
+    segment_index: int,
+    segment_total: int,
+    segment_start_s: float | None,
+    segment_end_s: float | None,
+    segment_completed: int | None = None,
+) -> None:
+    mgr = current_mgr()
+    with mgr.lock:
+        job = mgr.jobs.get(job_id)
+        if not job:
+            return
+        job["segment_index"] = segment_index
+        job["segment_total"] = segment_total
+        job["segment_start_seconds"] = segment_start_s
+        job["segment_end_seconds"] = segment_end_s
+        if segment_completed is not None:
+            job["segment_completed"] = segment_completed
+
+
+def _extract_segment(input_path: Path, segment: AudioSegment, output_path: Path) -> None:
+    duration = max(0.1, segment.extract_end_s - segment.extract_start_s)
+    result = subprocess.run(
+        [
+            FFMPEG,
+            "-hide_banner",
+            "-loglevel", "error",
+            "-y",
+            "-ss", f"{segment.extract_start_s:.3f}",
+            "-i", str(input_path),
+            "-t", f"{duration:.3f}",
+            "-ar", "16000",
+            "-ac", "1",
+            "-c:a", "pcm_s16le",
+            str(output_path),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"ffmpeg segment extract failed: {result.stderr.strip()}")
+
+
 def transcribe_audio(
     job_id: str,
     audio_path: Path,
@@ -299,51 +377,129 @@ def transcribe_audio(
     query: dict[str, list[str]],
 ) -> None:
     audio_duration = probe_audio_metadata(audio_path)["duration_seconds"]
-    _model_dir = os.getenv("WHISPER_MODEL_DIR", r"D:\ai\models")
     whisper_model_name = _query_value(query, "whisper_model", "large-v3")
-    _local_path = Path(_model_dir) / f"faster-whisper-{whisper_model_name}"
-    whisper_model = str(_local_path) if _local_path.is_dir() else whisper_model_name
+    whisper_model = resolve_whisper_model(whisper_model_name)
     language = _query_value(query, "language", "ja")
     max_sub_s = int(_query_value(query, "max_subtitle_seconds", "7"))
     dup_window_ms = int(_query_value(query, "duplicate_window_ms", "1500"))
+    segment_enable = bool_value(_query_value(query, "segment_enable", "0"))
+    segment_seconds = int(_query_value(query, "segment_seconds", "1800"))
+    segment_search_window_seconds = int(_query_value(query, "segment_search_window_seconds", "60"))
+    segment_min_silence_ms = int(_query_value(query, "segment_min_silence_ms", "700"))
+    segment_silence_threshold_db = float(_query_value(query, "segment_silence_threshold_db", "-40"))
+    segment_overlap_seconds = int(_query_value(query, "segment_overlap_seconds", "20"))
 
     log_event(logging.INFO, "whisper_load_start", job_id=job_id, model=whisper_model,
               language=language, audio_duration=round(audio_duration, 1))
     set_job_progress(job_id, "loading", 0)
 
-    def _load_whisper(path_or_name: str):
-        return WhisperModel(path_or_name, device="cuda", compute_type="float16")
+    model = get_whisper_model(whisper_model_name)
 
-    model = cached_model(f"whisper:{whisper_model}", lambda: _load_whisper(whisper_model))
+    vad_parameters = {
+        "threshold": float(_query_value(query, "vad_threshold", "0.25")),
+        "min_silence_duration_ms": int(_query_value(query, "vad_min_silence_ms", "300")),
+        "speech_pad_ms": int(_query_value(query, "vad_speech_pad_ms", "600")),
+    }
 
-    segments, info = model.transcribe(
-        str(audio_path), language=language, beam_size=8, best_of=8,
-        vad_filter=True,
-        vad_parameters={
-            "threshold": float(_query_value(query, "vad_threshold", "0.25")),
-            "min_silence_duration_ms": int(_query_value(query, "vad_min_silence_ms", "300")),
-            "speech_pad_ms": int(_query_value(query, "vad_speech_pad_ms", "600")),
-        },
-        word_timestamps=True,
-    )
-    set_job_progress(job_id, "transcribing", 0)
+    def transcribe_one(input_file: Path, offset_s: float, progress_base: float, progress_span: float) -> tuple[list[_Subtitle], Any]:
+        fw_segments, fw_info = model.transcribe(
+            str(input_file), language=language, beam_size=8, best_of=8,
+            vad_filter=True,
+            vad_parameters=vad_parameters,
+            word_timestamps=True,
+        )
+        part_subs: list[_Subtitle] = []
+        last_pct = -1
+        input_duration = probe_audio_metadata(input_file)["duration_seconds"]
+        for seg in fw_segments:
+            part_subs.append(_Subtitle(
+                start_ms=int((seg.start + offset_s) * 1000),
+                end_ms=int((seg.end + offset_s) * 1000),
+                text=seg.text.strip(),
+            ))
+            if input_duration > 0:
+                local_pct = min(99, int(seg.end / input_duration * 100))
+                pct = min(99, int(progress_base + local_pct * progress_span / 100))
+                if pct > last_pct:
+                    set_job_progress(job_id, "transcribing", pct)
+                    last_pct = pct
+        return part_subs, fw_info
 
     subs: list[_Subtitle] = []
-    last_pct = -1
-    for seg in segments:
-        subs.append(_Subtitle(
-            start_ms=int(seg.start * 1000), end_ms=int(seg.end * 1000), text=seg.text.strip(),
-        ))
-        if audio_duration > 0:
-            pct = min(99, int(seg.end / audio_duration * 100))
-            if pct > last_pct:
-                set_job_progress(job_id, "transcribing", pct)
-                last_pct = pct
+    info: Any | None = None
+    if segment_enable:
+        silences = detect_silence_ranges(
+            audio_path,
+            ffmpeg=FFMPEG,
+            noise_db=segment_silence_threshold_db,
+            min_silence_ms=segment_min_silence_ms,
+        )
+        audio_segments = build_segments(
+            audio_duration,
+            silences,
+            segment_seconds=segment_seconds,
+            search_window_seconds=segment_search_window_seconds,
+            overlap_seconds=segment_overlap_seconds,
+        )
+        log_event(
+            logging.INFO,
+            "segments_built",
+            job_id=job_id,
+            count=len(audio_segments),
+            duration_seconds=round(audio_duration, 3),
+            segment_seconds=segment_seconds,
+            overlap_seconds=segment_overlap_seconds,
+            cuts=[round(seg.start_s, 3) for seg in audio_segments] + [round(audio_segments[-1].end_s, 3)] if audio_segments else [],
+        )
+        segment_dir = output_path.with_name(f"{output_path.stem}.segments")
+        segment_dir.mkdir(parents=True, exist_ok=True)
+        _set_transcribe_segment(job_id, segment_index=0, segment_total=len(audio_segments),
+                                segment_start_s=None, segment_end_s=None, segment_completed=0)
+        for segment in audio_segments:
+            _set_transcribe_segment(
+                job_id,
+                segment_index=segment.index + 1,
+                segment_total=len(audio_segments),
+                segment_start_s=segment.start_s,
+                segment_end_s=segment.end_s,
+            )
+            log_event(
+                logging.INFO,
+                "segment_start",
+                job_id=job_id,
+                index=segment.index + 1,
+                total=len(audio_segments),
+                start_seconds=round(segment.start_s, 3),
+                end_seconds=round(segment.end_s, 3),
+                extract_start_seconds=round(segment.extract_start_s, 3),
+                extract_end_seconds=round(segment.extract_end_s, 3),
+            )
+            segment_wav = segment_dir / f"segment_{segment.index:03d}.wav"
+            _extract_segment(audio_path, segment, segment_wav)
+            progress_base = segment.index * 100 / max(1, len(audio_segments))
+            progress_span = 100 / max(1, len(audio_segments))
+            part_subs, info = transcribe_one(segment_wav, segment.extract_start_s, progress_base, progress_span)
+            subs.extend(part_subs)
+            _set_transcribe_segment(
+                job_id,
+                segment_index=segment.index + 1,
+                segment_total=len(audio_segments),
+                segment_start_s=segment.start_s,
+                segment_end_s=segment.end_s,
+                segment_completed=segment.index + 1,
+            )
+            log_event(logging.INFO, "segment_complete", job_id=job_id,
+                      index=segment.index + 1, total=len(audio_segments), count=len(part_subs))
+    else:
+        set_job_progress(job_id, "transcribing", 0)
+        subs, info = transcribe_one(audio_path, 0.0, 0.0, 100.0)
 
+    detected_language = getattr(info, "language", "")
+    language_probability = getattr(info, "language_probability", 0.0)
     log_event(logging.INFO, "whisper_raw_segments", job_id=job_id, count=len(subs),
-              detected_language=info.language, language_probability=round(info.language_probability, 4))
+              detected_language=detected_language, language_probability=round(language_probability, 4))
 
-    subs = _filter_duplicates(subs, max_sub_s, dup_window_ms)
+    subs = _filter_duplicates(sorted(subs, key=lambda sub: (sub.start_ms, sub.end_ms)), max_sub_s, dup_window_ms)
 
     log_event(logging.INFO, "whisper_filtered", job_id=job_id, count=len(subs))
 
