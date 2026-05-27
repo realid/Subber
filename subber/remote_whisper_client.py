@@ -148,6 +148,72 @@ def demucs_stage_index(stage: str) -> int | None:
         return 0
 
 
+def workflow_stage_for_state(endpoint: str, state: dict[str, object]) -> str:
+    stage = str(state.get("stage") or state.get("state") or "")
+    status = str(state.get("state") or "")
+    if stage == "transcribing" or (status == "completed" and endpoint in {"transcribe", "pipeline"}):
+        return "transcribe"
+    return "remote_audio"
+
+
+def workflow_progress_event(
+    endpoint: str,
+    job_id: str,
+    state: dict[str, object],
+    *,
+    event: str = "remote_state",
+) -> dict[str, object]:
+    stage = str(state.get("stage") or state.get("state") or "")
+    raw_percent = state.get("percent")
+    try:
+        progress = None if raw_percent is None else int(raw_percent)
+    except (TypeError, ValueError):
+        progress = None
+    message = stage_description(stage)
+    if stage == "queued":
+        message = queue_description(state)
+    if stage == "transcribing":
+        message = segment_description(state, message)
+    payload: dict[str, object] = {
+        "remote_job_id": job_id,
+        "remote_state": state.get("state"),
+        "remote_stage": stage,
+    }
+    for key in (
+        "queue_position", "queue_size", "segment_index", "segment_total",
+        "segment_start_seconds", "segment_end_seconds",
+    ):
+        if state.get(key) is not None:
+            payload[key] = state[key]
+    return {
+        "type": "workflow_event",
+        "stage": workflow_stage_for_state(endpoint, state),
+        "event": event,
+        "message": message,
+        "progress": progress,
+        "payload": payload,
+    }
+
+
+def upload_progress_event(uploaded: int, total: int) -> dict[str, object]:
+    percent = int(max(0, min(100, uploaded * 100 / max(1, total))))
+    return {
+        "type": "workflow_event",
+        "stage": "remote_audio",
+        "event": "upload",
+        "message": "上传音频",
+        "progress": percent,
+        "payload": {
+            "uploaded_bytes": uploaded,
+            "total_bytes": total,
+        },
+    }
+
+
+def print_json_event(event: dict[str, object]) -> None:
+    print(json.dumps(event, ensure_ascii=False, sort_keys=True), flush=True)
+
+
 def terminal_bar(percent: int, width: int) -> str:
     pct = max(0, min(100, percent))
     filled = round(width * pct / 100)
@@ -321,6 +387,7 @@ def main() -> int:
     parser.add_argument("--job-mode", choices=["transcribe", "demucs"], default="transcribe")
     parser.add_argument("--ui-demucs-step", type=int, default=2)
     parser.add_argument("--ui-whisper-step", type=int, default=3)
+    parser.add_argument("--json-events", action="store_true")
     args = parser.parse_args()
 
     endpoint = select_endpoint(args.job_mode, args.demucs_enable)
@@ -401,8 +468,10 @@ def main() -> int:
         upload_progress = make_upload_progress(console) if console is not None else None
         upload_task = None
         terminal_upload = None if upload_progress is not None else TerminalProgress("上传音频", total=total_bytes, bytes_mode=True)
+        last_upload_event_bucket: int | None = None
 
         def upload_body():
+            nonlocal last_upload_event_bucket
             uploaded = 0
             with args.input_audio.open("rb") as source:
                 while True:
@@ -415,6 +484,11 @@ def main() -> int:
                         upload_progress.update(upload_task, completed=uploaded)
                     elif terminal_upload is not None:
                         terminal_upload.update(uploaded)
+                    if args.json_events:
+                        bucket = int(max(0, min(100, uploaded * 100 / max(1, total_bytes)))) // 5
+                        if bucket != last_upload_event_bucket:
+                            print_json_event(upload_progress_event(uploaded, total_bytes))
+                            last_upload_event_bucket = bucket
 
         if upload_progress is not None:
             upload_progress.start()
@@ -457,6 +531,8 @@ def main() -> int:
         resp_json = response.json()
         job_id = resp_json["id"]
         job_state = resp_json.get("state", "queued")
+        if args.json_events:
+            print_json_event(workflow_progress_event(endpoint, job_id, resp_json, event="job_created"))
 
         # Idempotent hit: job already completed, skip to result download
         if job_state == "completed":
@@ -497,6 +573,18 @@ def main() -> int:
                 stage_progress = None
                 stage_progress_key = ""
 
+        def show_wait_status(key: str, label: str) -> None:
+            nonlocal stage_progress, stage_progress_key
+            if stage_progress is None or stage_progress_key != key:
+                finish_stage_progress(done=False)
+                stage_progress_key = key
+                stage_progress = TerminalProgress(label)
+            stage_progress.update(label=label, force=True)
+
+        def refresh_active_progress() -> None:
+            if stage_progress is not None and stage_progress.total is None:
+                stage_progress.update(force=True)
+
         def show_demucs(stage: str, percent: int | None) -> None:
             nonlocal demucs_section_printed, stage_progress, stage_progress_key
             index = demucs_stage_index(stage)
@@ -518,6 +606,8 @@ def main() -> int:
             stage = str(state.get("stage") or status)
             raw_percent = state.get("percent")
             percent = int(raw_percent) if raw_percent is not None else None
+            if args.json_events:
+                print_json_event(workflow_progress_event(endpoint, job_id, state))
             demucs_index = demucs_stage_index(stage)
             if stage in {"queued"}:
                 description = queue_description(state)
@@ -570,13 +660,10 @@ def main() -> int:
                         raise RuntimeError(
                             f"远程听译服务连续 {format_duration(outage)} 无响应: {exc}"
                         ) from exc
-                    if outage >= 30:
-                        finish_stage_progress(done=False)
-                        finish_stage_progress(done=False)
-                        if now - last_status_warning >= heartbeat_seconds:
-                            elapsed = format_duration(now - run_started)
-                            print(f"等待服务响应 • 已运行 {elapsed}", flush=True)
-                            last_status_warning = now
+                    if now - last_status_warning >= heartbeat_seconds:
+                        elapsed = format_duration(now - run_started)
+                        show_wait_status("status_retry", f"状态查询重试 · 已运行 {elapsed}")
+                        last_status_warning = now
                     time.sleep(1)
                     continue
                 state = state_response.json()
@@ -598,6 +685,7 @@ def main() -> int:
                     data_lines: list[str] = []
                     for line in response.iter_lines():
                         if line.startswith(":"):
+                            refresh_active_progress()
                             continue
                         if line.startswith("data:"):
                             data_lines.append(line[5:].lstrip())
@@ -644,13 +732,8 @@ def main() -> int:
                         ) from exc
                     delay = sse_reconnect_seconds[min(attempts, len(sse_reconnect_seconds) - 1)]
                     attempts += 1
-                    finish_stage_progress(done=False)
-                    finish_stage_progress(done=False)
                     elapsed = format_duration(time.monotonic() - run_started)
-                    print(
-                        f"进度流断开，{delay:.0f}s 后重连 • 已运行 {elapsed}",
-                        flush=True,
-                    )
+                    show_wait_status("sse_retry", f"进度流重连 · {delay:.0f}s 后重试 · 已运行 {elapsed}")
                     time.sleep(delay)
 
         try:
@@ -660,7 +743,7 @@ def main() -> int:
                 raise
             except (httpx.RequestError, httpx.HTTPStatusError, RuntimeError) as exc:
                 if str(exc).strip():
-                    print(f"SSE 进度流不可用，回退 {poll_seconds:.0f}s 轮询: {exc}", flush=True)
+                    show_wait_status("poll_fallback", f"SSE 不可用，改用 {poll_seconds:.0f}s 状态查询")
                 poll_status()
         finally:
             finish_stage_progress(done=True)

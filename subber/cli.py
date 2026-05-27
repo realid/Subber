@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 import os
 import shutil
 import signal
@@ -22,7 +23,20 @@ from .audio import (
     vocals_output_path,
 )
 from .config import Config, config, resolve_whisper_quality
+from . import queue_store
+from .daemon import (
+    DaemonAlreadyRunning,
+    acquire_daemon_lock,
+    clear_daemon_state,
+    daemon_log_path,
+    daemon_status,
+    release_daemon_lock,
+    spawn_daemon,
+    update_heartbeat,
+    write_daemon_state,
+)
 from .ui import TerminalUI, format_duration
+from .workflow import WorkflowCallback, WorkflowEvent, WorkflowTask, emit as emit_workflow, run_task as run_workflow_task
 
 # ── helpers ────────────────────────────────────────────────────────
 
@@ -34,6 +48,11 @@ _info = _ui.info
 _ok = _ui.ok
 _warn = _ui.warn
 _fail = _ui.fail
+
+
+class _QueueTaskCancelled(RuntimeError):
+    pass
+
 
 def _apply_demucs_mode(cfg: Config, mode: str | None) -> None:
     selected = (mode or cfg.demucs.mode).strip().lower()
@@ -214,6 +233,7 @@ def _run_remote_whisper(
     api_url: str,
     *,
     job_mode: str = "transcribe",
+    on_event: WorkflowCallback | None = None,
 ) -> None:
     client_script = _script_dir / "subber" / "remote_whisper_client.py"
     wq = cfg.whisper.quality
@@ -245,7 +265,46 @@ def _run_remote_whisper(
         "--ui-demucs-step", "2",
         "--ui-whisper-step", "3",
     ]
-    _run(args)
+    if on_event is None:
+        _run(args)
+        return
+
+    args.append("--json-events")
+    process = subprocess.Popen(
+        args,
+        stdout=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    assert process.stdout is not None
+    for line in process.stdout:
+        text = line.rstrip("\n")
+        try:
+            event = json.loads(text)
+        except json.JSONDecodeError:
+            print(text, flush=True)
+            continue
+        if not isinstance(event, dict) or event.get("type") != "workflow_event":
+            print(text, flush=True)
+            continue
+        raw_progress = event.get("progress")
+        try:
+            progress = None if raw_progress is None else int(raw_progress)
+        except (TypeError, ValueError):
+            progress = None
+        payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+        emit_workflow(
+            on_event,
+            str(event.get("stage") or "remote_audio"),
+            str(event.get("message") or ""),
+            progress,
+            event=str(event.get("event") or "remote_state"),
+            **payload,
+        )
+    returncode = process.wait()
+    if returncode != 0:
+        _fail(f"exit {returncode}")
+        sys.exit(returncode)
 
 
 def _run_local_whisper(wav_path: str, ja_srt_path: str, cfg: Config) -> None:
@@ -369,6 +428,715 @@ def _resolve_prefix(input_path: str, args: argparse.Namespace) -> str:
     return prefix
 
 
+def _queue_options_snapshot(args: argparse.Namespace) -> dict[str, object]:
+    keys = [
+        "task", "output_dir", "output_prefix", "fail_fast", "dry_run", "whisper_api",
+        "demucs", "translate_api", "translate_model", "translate_api_key_env",
+        "translate_stream", "translate_ctx",
+    ]
+    return {key: getattr(args, key) for key in keys if hasattr(args, key)}
+
+
+def _queue_add(args: argparse.Namespace) -> int:
+    if args.output_prefix and len(args.inputs) != 1:
+        _fail("--output-prefix 只允许在单文件输入时使用")
+        return 2
+    if args.output_prefix and args.output_dir:
+        _fail("--output-prefix 不能和 --output-dir 同时使用")
+        return 2
+    run_id = queue_store.create_run(args.task, _queue_options_snapshot(args))
+    for input_path in args.inputs:
+        prefix = _resolve_prefix(input_path, args)
+        queue_store.add_task(run_id, args.task, input_path, prefix, _queue_options_snapshot(args))
+    _ok(f"已添加 {len(args.inputs)} 个任务")
+    print(f"run: {run_id}")
+    return 0
+
+
+def _queue_list(_args: argparse.Namespace) -> int:
+    tasks = queue_store.list_tasks()
+    if not tasks:
+        _info("队列为空")
+        return 0
+    rows = [("ID", "State      Stage         Progress  Input")]
+    for task in tasks:
+        stage = task.get("stage") or "-"
+        progress = "-" if task.get("progress") is None else f"{task['progress']}%"
+        rows.append((
+            str(task["id"]),
+            f"{str(task['status']):<10} {str(stage):<13} {progress:<8} {task['input_path']}",
+        ))
+    _ui.summary_table(rows)
+    return 0
+
+
+def _queue_status(_args: argparse.Namespace) -> int:
+    tasks = queue_store.list_tasks()
+    counts: dict[str, int] = {}
+    for task in tasks:
+        status = str(task["status"])
+        counts[status] = counts.get(status, 0) + 1
+    for key in ("pending", "running", "completed", "failed", "cancelled", "skipped", "interrupted"):
+        print(f"{key}: {counts.get(key, 0)}")
+    paused = queue_store.get_control("paused", "false")
+    stop_after_current = queue_store.get_control("stop_after_current", "false")
+    print(f"paused: {paused}")
+    print(f"stop_after_current: {stop_after_current}")
+    return 0
+
+
+def _task_progress(task: dict[str, object]) -> str:
+    return "-" if task.get("progress") is None else f"{task['progress']}%"
+
+
+def _queue_counts(tasks: list[dict[str, object]]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for task in tasks:
+        status = str(task["status"])
+        counts[status] = counts.get(status, 0) + 1
+    return counts
+
+
+def _queue_last_events(tasks: list[dict[str, object]], limit: int) -> dict[int, list[dict[str, object]]]:
+    if limit <= 0:
+        return {}
+    result: dict[int, list[dict[str, object]]] = {}
+    for task in tasks:
+        task_id = int(task["id"])
+        result[task_id] = queue_store.list_recent_events(task_id=task_id, limit=limit)
+    return result
+
+
+def _queue_snapshot(*, all_tasks: bool = False, event_limit: int = 3) -> dict[str, object]:
+    tasks = queue_store.list_tasks()
+    counts = _queue_counts(tasks)
+    visible_tasks = tasks if all_tasks else [
+        task for task in tasks
+        if str(task["status"]) in {"pending", "running", "failed", "cancelled", "interrupted"}
+    ]
+    if not all_tasks:
+        completed = [task for task in tasks if str(task["status"]) == "completed"]
+        visible_tasks.extend(completed[-5:])
+    running_tasks = [task for task in tasks if str(task["status"]) == "running"]
+    events = _queue_last_events(running_tasks, event_limit)
+    controls = {
+        "paused": queue_store.get_control("paused", "false"),
+        "stop_after_current": queue_store.get_control("stop_after_current", "false"),
+        "cancel_current": queue_store.get_control("cancel_current", "false"),
+        "daemon_stop": queue_store.get_control("daemon_stop", "false"),
+    }
+    return {
+        "now": time.time(),
+        "summary": counts,
+        "controls": controls,
+        "tasks": visible_tasks,
+        "running": running_tasks,
+        "events": events,
+        "total": len(tasks),
+    }
+
+
+def _print_watch_task(task: dict[str, object]) -> None:
+    task_id = int(task["id"])
+    status = str(task["status"])
+    stage = str(task.get("stage") or "-")
+    progress = _task_progress(task)
+    name = Path(str(task["input_path"])).name
+    print(f"#{task_id:<4} {status:<10} {stage:<13} {progress:<8} {name}")
+
+
+def _print_watch_snapshot(snapshot: dict[str, object], *, event_limit: int) -> None:
+    counts = snapshot["summary"]
+    assert isinstance(counts, dict)
+    controls = snapshot["controls"]
+    assert isinstance(controls, dict)
+    now = _format_event_time(snapshot["now"])
+    print(f"Subber Queue  {now}")
+    print()
+    print(
+        "Summary  "
+        f"pending={counts.get('pending', 0)}  "
+        f"running={counts.get('running', 0)}  "
+        f"completed={counts.get('completed', 0)}  "
+        f"failed={counts.get('failed', 0)}  "
+        f"cancelled={counts.get('cancelled', 0)}  "
+        f"paused={controls.get('paused')}"
+    )
+    if controls.get("stop_after_current") == "true" or controls.get("cancel_current") == "true":
+        print(
+            "Control  "
+            f"stop_after_current={controls.get('stop_after_current')}  "
+            f"cancel_current={controls.get('cancel_current')}"
+        )
+    print()
+    running = snapshot["running"]
+    assert isinstance(running, list)
+    if running:
+        print("Current")
+        events = snapshot["events"]
+        assert isinstance(events, dict)
+        for task in running:
+            assert isinstance(task, dict)
+            _print_watch_task(task)
+            for event in events.get(int(task["id"]), [])[-event_limit:]:
+                payload = _event_payload(event)
+                detail = _event_detail(payload)
+                line = f"      last {str(event.get('event') or '-')}  {str(event.get('message') or '')}".rstrip()
+                if detail:
+                    line = f"{line}  {detail}"
+                print(line)
+        print()
+    tasks = snapshot["tasks"]
+    assert isinstance(tasks, list)
+    print("Queue")
+    if not tasks:
+        print("  空")
+    for task in tasks:
+        assert isinstance(task, dict)
+        _print_watch_task(task)
+
+
+def _json_ready(value: object) -> object:
+    if isinstance(value, dict):
+        return {str(key): _json_ready(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_ready(item) for item in value]
+    return value
+
+
+def _queue_watch(args: argparse.Namespace) -> int:
+    while True:
+        snapshot = _queue_snapshot(all_tasks=args.all, event_limit=args.events)
+        if args.json:
+            print(json.dumps(_json_ready(snapshot), ensure_ascii=False, sort_keys=True))
+            return 0
+        if not args.once and not args.no_clear:
+            print("\033[2J\033[H", end="")
+        _print_watch_snapshot(snapshot, event_limit=args.events)
+        if args.once:
+            return 0
+        time.sleep(args.interval)
+
+
+def _format_event_time(value: object) -> str:
+    try:
+        return time.strftime("%H:%M:%S", time.localtime(float(value)))
+    except (TypeError, ValueError, OverflowError):
+        return "--:--:--"
+
+
+def _event_payload(event: dict[str, object]) -> dict[str, object]:
+    payload_json = str(event.get("payload_json") or "{}")
+    try:
+        payload = json.loads(payload_json)
+    except json.JSONDecodeError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _event_stage(event: dict[str, object], payload: dict[str, object]) -> str:
+    stage = payload.get("stage") or event.get("event") or "-"
+    return str(stage)
+
+
+def _event_detail(payload: dict[str, object]) -> str:
+    detail_keys = [
+        "progress", "input", "output", "api", "remote_job_id", "status",
+        "queue_position", "queue_size",
+    ]
+    parts: list[str] = []
+    for key in detail_keys:
+        value = payload.get(key)
+        if value is not None:
+            parts.append(f"{key}={value}")
+    return " ".join(parts)
+
+
+def _queue_print_events(
+    events: list[dict[str, object]],
+    *,
+    verbose: bool = False,
+    jsonl: bool = False,
+) -> int | None:
+    last_id: int | None = None
+    for event in events:
+        event_id = int(event["id"])
+        last_id = event_id
+        payload = _event_payload(event)
+        if jsonl:
+            row = {
+                "id": event_id,
+                "time": float(event.get("created_at") or 0),
+                "task_id": event.get("task_id"),
+                "level": event.get("level"),
+                "event": event.get("event"),
+                "stage": _event_stage(event, payload),
+                "message": event.get("message") or "",
+                "payload": payload,
+            }
+            print(json.dumps(row, ensure_ascii=False, sort_keys=True))
+            continue
+        task = f"#{event.get('task_id')}" if event.get("task_id") is not None else "-"
+        level = str(event.get("level") or "info").upper()
+        name = str(event.get("event") or "-")
+        message = str(event.get("message") or "")
+        ts = _format_event_time(event.get("created_at"))
+        stage = _event_stage(event, payload)
+        detail = _event_detail(payload)
+        line = f"{ts} {task:<5} {stage:<13} {level:<7} {name:<16} {message}".rstrip()
+        if detail:
+            line = f"{line}  {detail}"
+        print(line)
+        if verbose and payload:
+            print(f"      payload={json.dumps(payload, ensure_ascii=False, sort_keys=True)}")
+    return last_id
+
+
+def _queue_logs(args: argparse.Namespace) -> int:
+    if args.task_id is not None and queue_store.get_task(args.task_id) is None:
+        _fail(f"队列任务不存在: {args.task_id}")
+        return 2
+    last_id: int | None = None
+    while True:
+        if last_id is None:
+            events = queue_store.list_recent_events(task_id=args.task_id, limit=args.limit)
+        else:
+            events = queue_store.list_events(task_id=args.task_id, after_id=last_id)
+        if events:
+            last_id = _queue_print_events(events, verbose=args.verbose, jsonl=args.jsonl)
+        elif not args.follow:
+            _info("没有队列日志")
+        if not args.follow:
+            return 0
+        time.sleep(args.interval)
+
+
+def _queue_pause(_args: argparse.Namespace) -> int:
+    queue_store.set_control("paused", "true")
+    _ok("队列已暂停")
+    return 0
+
+
+def _queue_resume(_args: argparse.Namespace) -> int:
+    queue_store.set_control("paused", "false")
+    _ok("队列已恢复")
+    return 0
+
+
+def _queue_stop_after_current(_args: argparse.Namespace) -> int:
+    queue_store.set_control("stop_after_current", "true")
+    _ok("已设置当前任务结束后停止")
+    return 0
+
+
+def _queue_cancel_current(_args: argparse.Namespace) -> int:
+    queue_store.set_control("cancel_current", "true")
+    _ok("已请求取消当前任务")
+    return 0
+
+
+def _queue_task_or_error(task_id: int) -> dict[str, object] | None:
+    task = queue_store.get_task(task_id)
+    if task is None:
+        _fail(f"队列任务不存在: {task_id}")
+        return None
+    return task
+
+
+def _queue_retry(args: argparse.Namespace) -> int:
+    retryable = {"failed", "interrupted", "cancelled"}
+    if args.failed:
+        tasks = [
+            task for task in queue_store.list_tasks()
+            if str(task["status"]) in {"failed", "interrupted"}
+        ]
+    else:
+        task = _queue_task_or_error(args.task_id)
+        if task is None:
+            return 2
+        tasks = [task]
+    if not tasks:
+        _info("没有可重试任务")
+        return 0
+
+    changed = 0
+    for task in tasks:
+        status = str(task["status"])
+        task_id = int(task["id"])
+        if status not in retryable:
+            _fail(f"任务 {task_id} 当前状态不可重试: {status}")
+            return 2
+        queue_store.update_task(
+            task_id,
+            status="pending",
+            stage=None,
+            progress=None,
+            error=None,
+            remote_job_id=None,
+            started_at=None,
+            finished_at=None,
+        )
+        queue_store.append_event(
+            run_id=str(task["run_id"]),
+            task_id=task_id,
+            level="info",
+            event="retry",
+            message="task reset to pending",
+        )
+        changed += 1
+    _ok(f"已重试 {changed} 个任务")
+    return 0
+
+
+def _queue_skip(args: argparse.Namespace) -> int:
+    task = _queue_task_or_error(args.task_id)
+    if task is None:
+        return 2
+    status = str(task["status"])
+    if status != "pending":
+        _fail(f"只能跳过 pending 任务；任务 {args.task_id} 当前状态: {status}")
+        return 2
+    queue_store.update_task(
+        args.task_id,
+        status="skipped",
+        stage=None,
+        progress=None,
+        error=None,
+        finished_at=time.time(),
+    )
+    queue_store.append_event(
+        run_id=str(task["run_id"]),
+        task_id=args.task_id,
+        level="info",
+        event="skip",
+        message="task skipped",
+    )
+    _ok(f"已跳过任务 {args.task_id}")
+    return 0
+
+
+def _queue_remove(args: argparse.Namespace) -> int:
+    task = _queue_task_or_error(args.task_id)
+    if task is None:
+        return 2
+    status = str(task["status"])
+    removable = {"completed", "failed", "cancelled", "skipped", "interrupted"}
+    if status not in removable:
+        _fail(f"任务 {args.task_id} 当前状态不可删除: {status}")
+        return 2
+    queue_store.delete_task(args.task_id)
+    _ok(f"已删除任务 {args.task_id}")
+    return 0
+
+
+def _queue_clear(args: argparse.Namespace) -> int:
+    statuses: set[str] = set()
+    if args.completed:
+        statuses.add("completed")
+    if not statuses:
+        _fail("queue clear 需要指定清理范围，例如 --completed")
+        return 2
+    count = queue_store.delete_tasks_by_status(statuses)
+    _ok(f"已清理 {count} 个任务")
+    return 0
+
+
+def _queue_task_args(task: dict[str, object]) -> argparse.Namespace:
+    options = json.loads(str(task.get("options_json") or "{}"))
+    defaults = {
+        "demucs": options.get("demucs"),
+        "whisper_api": options.get("whisper_api"),
+        "translate_api": options.get("translate_api"),
+        "translate_model": options.get("translate_model"),
+        "translate_api_key_env": options.get("translate_api_key_env"),
+        "translate_stream": options.get("translate_stream"),
+        "translate_ctx": options.get("translate_ctx"),
+    }
+    return argparse.Namespace(**defaults)
+
+
+def _queue_mark_interrupted() -> None:
+    for task in queue_store.list_tasks(status="running"):
+        task_id = int(task["id"])
+        queue_store.update_task(
+            task_id,
+            status="interrupted",
+            stage=None,
+            progress=None,
+            error="runner interrupted",
+            finished_at=time.time(),
+        )
+        queue_store.append_event(
+            run_id=str(task["run_id"]),
+            task_id=task_id,
+            level="warning",
+            event="interrupted",
+            message="runner started with stale running task",
+        )
+
+
+def _queue_run(args: argparse.Namespace) -> int:
+    _queue_mark_interrupted()
+    if queue_store.get_control("paused", "false") == "true":
+        _info("队列已暂停，未消费任务")
+        return 0
+
+    failures = 0
+    processed = 0
+    while True:
+        pending = queue_store.list_tasks(status="pending")
+        if not pending:
+            if processed == 0:
+                _info("没有待处理任务")
+            break
+        task = pending[0]
+        processed += 1
+        task_id = int(task["id"])
+        task_type = str(task["task_type"])
+        input_path = str(task["input_path"])
+        output_prefix = str(task["output_prefix"])
+        _info(f"执行队列任务 {task_id}: {input_path}")
+        queue_store.update_task(
+            task_id,
+            status="running",
+            stage="prepare_audio",
+            progress=None,
+            error=None,
+            started_at=time.time(),
+        )
+        queue_store.append_event(
+            run_id=str(task["run_id"]),
+            task_id=task_id,
+            level="info",
+            event="task_start",
+            message=input_path,
+        )
+
+        cfg = copy.deepcopy(config)
+        _apply_cli_overrides(cfg, _queue_task_args(task))
+
+        def on_event(event: WorkflowEvent) -> None:
+            if queue_store.get_control("cancel_current", "false") == "true":
+                queue_store.append_event(
+                    run_id=str(task["run_id"]),
+                    task_id=task_id,
+                    level="warning",
+                    event="cancel_requested",
+                    message=f"cancel at stage {event.stage}",
+                    payload=event.payload,
+                )
+                raise _QueueTaskCancelled(f"cancelled at stage {event.stage}")
+            queue_store.update_task(task_id, stage=event.stage, progress=event.progress)
+            queue_store.append_event(
+                run_id=str(task["run_id"]),
+                task_id=task_id,
+                level="info",
+                event=event.stage,
+                message=event.message,
+                payload=event.payload,
+            )
+
+        workflow_task = WorkflowTask(
+            task_type=task_type,
+            input_path=input_path,
+            output_prefix=output_prefix,
+            dry_run=args.dry_run,
+        )
+        try:
+            code = run_workflow_task(workflow_task, cfg, runner=run_one, on_event=on_event)
+        except _QueueTaskCancelled as exc:
+            code = 130
+            error = str(exc)
+            cancelled = True
+        except Exception as exc:
+            code = 3
+            error = str(exc) or type(exc).__name__
+            cancelled = False
+        else:
+            error = ""
+            cancelled = False
+
+        if cancelled:
+            queue_store.set_control("cancel_current", "false")
+            queue_store.update_task(
+                task_id,
+                status="cancelled",
+                stage=None,
+                progress=None,
+                error=error,
+                finished_at=time.time(),
+            )
+            queue_store.append_event(
+                run_id=str(task["run_id"]),
+                task_id=task_id,
+                level="warning",
+                event="task_cancelled",
+                message=error,
+            )
+        elif code == 0:
+            queue_store.update_task(
+                task_id,
+                status="completed",
+                stage="done",
+                progress=100,
+                error=None,
+                finished_at=time.time(),
+            )
+            queue_store.append_event(
+                run_id=str(task["run_id"]),
+                task_id=task_id,
+                level="info",
+                event="task_complete",
+                message=input_path,
+            )
+        else:
+            failures += 1
+            queue_store.update_task(
+                task_id,
+                status="failed",
+                stage=None,
+                progress=None,
+                error=error or f"exit {code}",
+                finished_at=time.time(),
+            )
+            queue_store.append_event(
+                run_id=str(task["run_id"]),
+                task_id=task_id,
+                level="error",
+                event="task_failed",
+                message=error or f"exit {code}",
+            )
+            if args.fail_fast:
+                return code or 3
+
+        if queue_store.get_control("stop_after_current", "false") == "true":
+            queue_store.set_control("stop_after_current", "false")
+            _info("当前任务结束，队列停止")
+            break
+        if queue_store.get_control("paused", "false") == "true":
+            _info("队列已暂停")
+            break
+        if queue_store.get_control("cancel_current", "false") == "true":
+            queue_store.set_control("cancel_current", "false")
+
+    return 3 if failures else 0
+
+
+def _queue_has_pending() -> bool:
+    return bool(queue_store.list_tasks(status="pending"))
+
+
+def _daemon_loop(args: argparse.Namespace) -> int:
+    try:
+        acquire_daemon_lock()
+    except DaemonAlreadyRunning as exc:
+        _fail(str(exc))
+        return 3
+
+    queue_store.set_control("daemon_stop", "false")
+    started_at = time.time()
+    write_daemon_state(started_at=started_at)
+    _info("daemon 已启动")
+    try:
+        while True:
+            update_heartbeat()
+            if queue_store.get_control("daemon_stop", "false") == "true":
+                _info("收到 daemon stop 请求")
+                break
+            if _queue_has_pending():
+                run_args = argparse.Namespace(dry_run=args.dry_run, fail_fast=False)
+                code = _queue_run(run_args)
+                if code != 0:
+                    _warn(f"队列本轮执行返回 exit {code}")
+            elif args.once:
+                break
+            time.sleep(args.interval)
+    finally:
+        queue_store.set_control("daemon_stop", "false")
+        release_daemon_lock()
+        clear_daemon_state()
+    return 0
+
+
+def _run_queue_command(args: argparse.Namespace) -> int:
+    if args.queue_command == "add":
+        return _queue_add(args)
+    if args.queue_command == "list":
+        return _queue_list(args)
+    if args.queue_command == "status":
+        return _queue_status(args)
+    if args.queue_command == "watch":
+        return _queue_watch(args)
+    if args.queue_command == "logs":
+        return _queue_logs(args)
+    if args.queue_command == "pause":
+        return _queue_pause(args)
+    if args.queue_command == "resume":
+        return _queue_resume(args)
+    if args.queue_command == "stop-after-current":
+        return _queue_stop_after_current(args)
+    if args.queue_command == "cancel-current":
+        return _queue_cancel_current(args)
+    if args.queue_command == "retry":
+        return _queue_retry(args)
+    if args.queue_command == "skip":
+        return _queue_skip(args)
+    if args.queue_command == "remove":
+        return _queue_remove(args)
+    if args.queue_command == "clear":
+        return _queue_clear(args)
+    if args.queue_command == "run":
+        return _queue_run(args)
+    _fail(f"不支持的 queue 命令: {args.queue_command}")
+    return 2
+
+
+def _daemon_status(_args: argparse.Namespace) -> int:
+    state = daemon_status()
+    status = str(state.get("status") or "stopped")
+    print(f"status: {status}")
+    for key in ("pid", "started_at", "heartbeat_at", "queue_db", "state_file", "lock_file"):
+        if key in state and state[key] is not None:
+            print(f"{key}: {state[key]}")
+    print(f"log_file: {daemon_log_path()}")
+    return 0
+
+
+def _daemon_start(_args: argparse.Namespace) -> int:
+    state = daemon_status()
+    if state.get("status") == "running":
+        _fail(f"daemon 已在运行: pid {state.get('pid')}")
+        return 3
+    queue_store.set_control("daemon_stop", "false")
+    process = spawn_daemon(dry_run=_args.dry_run, interval=_args.interval)
+    _ok(f"daemon 已启动: pid {process.pid}")
+    _info(f"日志: {daemon_log_path()}")
+    return 0
+
+
+def _daemon_stop(_args: argparse.Namespace) -> int:
+    state = daemon_status()
+    if state.get("status") == "running":
+        queue_store.set_control("daemon_stop", "true")
+        _ok(f"已请求 daemon 停止: pid {state.get('pid')}")
+        return 0
+    _info("daemon 未运行")
+    return 0
+
+
+def _run_daemon_command(args: argparse.Namespace) -> int:
+    if args.daemon_command == "status":
+        return _daemon_status(args)
+    if args.daemon_command == "start":
+        return _daemon_start(args)
+    if args.daemon_command == "stop":
+        return _daemon_stop(args)
+    if args.daemon_command == "run":
+        return _daemon_loop(args)
+    _fail(f"不支持的 daemon 命令: {args.daemon_command}")
+    return 2
+
+
 def _task_plan(task: str, kind: str | None) -> tuple[bool, bool, bool] | None:
     if kind is None:
         return None
@@ -426,7 +1194,15 @@ def _print_dry_run(
     _ui.summary_table(rows)
 
 
-def run_one(task: str, input_path: str, prefix: str, cfg: Config, *, dry_run: bool = False) -> int:
+def run_one(
+    task: str,
+    input_path: str,
+    prefix: str,
+    cfg: Config,
+    *,
+    dry_run: bool = False,
+    on_event: WorkflowCallback | None = None,
+) -> int:
     _ui.step_index = 0
     p = Path(input_path)
     kind = detect_input(input_path)
@@ -468,6 +1244,13 @@ def run_one(task: str, input_path: str, prefix: str, cfg: Config, *, dry_run: bo
     zh_srt = f"{prefix}.zh.srt"
 
     if dry_run:
+        if do_transcribe:
+            emit_workflow(on_event, "prepare_audio", "计划准备音频", 0, input=input_path)
+            emit_workflow(on_event, "remote_audio", "计划远端音频处理", 0, input=audio_path)
+            if not do_demucs_only:
+                emit_workflow(on_event, "transcribe", "计划听译", 0, output=ja_srt)
+        if do_translate:
+            emit_workflow(on_event, "translate", "计划翻译", 0, input=ja_srt, output=zh_srt)
         _print_dry_run(
             task,
             input_path,
@@ -478,6 +1261,7 @@ def run_one(task: str, input_path: str, prefix: str, cfg: Config, *, dry_run: bo
             do_translate=do_translate,
             do_demucs_only=do_demucs_only,
         )
+        emit_workflow(on_event, "done", "dry-run 完成", 100)
         return 0
 
     if do_demucs_only:
@@ -504,19 +1288,25 @@ def run_one(task: str, input_path: str, prefix: str, cfg: Config, *, dry_run: bo
         _ui.step("准备音频")
         t0 = time.monotonic()
         remote_ran = False
+        emit_workflow(on_event, "prepare_audio", "准备音频", 0, input=input_path)
         audio_path = prepare_audio(input_path, prefix, cfg, run=_run, info=_info, ok=_ok)
+        emit_workflow(on_event, "prepare_audio", "音频准备完成", 100, output=audio_path)
         _ui.step_done(time.monotonic() - t0)
 
         if cfg.services.audio.prefer:
             url = _whisper_ready(cfg)
             if url:
+                emit_workflow(on_event, "remote_audio", "提交远端音频处理", None, api=url, input=audio_path)
                 _run_remote_whisper(
                     audio_path,
                     ja_srt,
                     cfg,
                     url,
                     job_mode="demucs" if do_demucs_only else "transcribe",
+                    on_event=on_event,
                 )
+                if not do_demucs_only:
+                    emit_workflow(on_event, "transcribe", "远端听译完成", 100, output=ja_srt)
                 remote_ran = True
             elif cfg.services.audio.require:
                 _fail(
@@ -528,14 +1318,18 @@ def run_one(task: str, input_path: str, prefix: str, cfg: Config, *, dry_run: bo
                 _warn("远程听译不可达，回退本地。")
                 _ui.step("生成字幕", )
                 t0 = time.monotonic()
+                emit_workflow(on_event, "transcribe", "本地听译", 0, input=audio_path, output=ja_srt)
                 _run_local_whisper(audio_path, ja_srt, cfg)
+                emit_workflow(on_event, "transcribe", "本地听译完成", 100, output=ja_srt)
         else:
             if do_demucs_only:
                 _fail("demucs 任务需要远程听译服务。")
                 return 1
             _ui.step("生成字幕", )
             t0 = time.monotonic()
+            emit_workflow(on_event, "transcribe", "本地听译", 0, input=audio_path, output=ja_srt)
             _run_local_whisper(audio_path, ja_srt, cfg)
+            emit_workflow(on_event, "transcribe", "本地听译完成", 100, output=ja_srt)
 
         if not remote_ran:
             _ui.step_done(time.monotonic() - t0)
@@ -552,8 +1346,11 @@ def run_one(task: str, input_path: str, prefix: str, cfg: Config, *, dry_run: bo
         translate_step = 4 if do_transcribe and remote_ran else None
         _ui.step("翻译字幕", number=translate_step)
         t0 = time.monotonic()
+        emit_workflow(on_event, "translate", "准备翻译服务", 0, input=ja_srt, output=zh_srt)
         base_url = _ensure_translate_api(cfg)
+        emit_workflow(on_event, "translate", "翻译字幕", None, api=base_url, input=ja_srt, output=zh_srt)
         _translate(ja_srt, zh_srt, base_url, cfg)
+        emit_workflow(on_event, "translate", "翻译完成", 100, output=zh_srt)
         _ui.step_done(time.monotonic() - t0)
 
     total_elapsed = time.monotonic() - t_total_start
@@ -573,6 +1370,7 @@ def run_one(task: str, input_path: str, prefix: str, cfg: Config, *, dry_run: bo
     if rows:
         _ui.summary_table(rows)
 
+    emit_workflow(on_event, "done", "任务完成", 100)
     return 0
 
 
@@ -619,6 +1417,70 @@ def build_parser() -> argparse.ArgumentParser:
     translate_parser = subparsers.add_parser("translate", help="Translate existing SRT")
     _add_common_options(translate_parser)
 
+    queue_parser = subparsers.add_parser("queue", help="Manage local persistent queue")
+    queue_subparsers = queue_parser.add_subparsers(dest="queue_command", required=True)
+
+    queue_add = queue_subparsers.add_parser("add", help="Add tasks to local queue")
+    queue_add.add_argument("inputs", nargs="+", help="Input video/audio/srt files")
+    queue_add.add_argument("--task", choices=["run", "demucs", "transcribe", "translate"], required=True)
+    queue_add.add_argument("--output-dir", help="Output directory")
+    queue_add.add_argument("--output-prefix", help="Output prefix, only allowed with one input")
+    queue_add.add_argument("--fail-fast", action="store_true", help="Stop on first failed input")
+    queue_add.add_argument("--dry-run", action="store_true", help="Print execution plan without running")
+    queue_add.add_argument("--whisper-api", help="Remote Whisper service URL")
+    _add_demucs_option(queue_add)
+    queue_add.add_argument("--translate-api", help="OpenAI-compatible /v1 base URL")
+    queue_add.add_argument("--translate-model", help="OpenAI-compatible model name")
+    queue_add.add_argument("--translate-api-key-env", help="Environment variable containing API key")
+    queue_add.add_argument("--translate-stream", choices=["on", "off"], help="Enable translation stream")
+    queue_add.add_argument("--translate-ctx", type=int, help="Translation provider context size")
+
+    queue_subparsers.add_parser("list", help="List local queued tasks")
+    queue_subparsers.add_parser("status", help="Show local queue status")
+    queue_watch = queue_subparsers.add_parser("watch", help="Watch local queue status")
+    queue_watch.add_argument("--once", action="store_true", help="Print one snapshot and exit")
+    queue_watch.add_argument("--interval", type=float, default=2.0, help="Refresh interval in seconds")
+    queue_watch.add_argument("--events", type=int, default=3, help="Recent events per running task")
+    queue_watch.add_argument("--all", action="store_true", help="Show all tasks")
+    queue_watch.add_argument("--no-clear", action="store_true", help="Do not clear terminal between refreshes")
+    queue_watch.add_argument("--json", action="store_true", help="Print one snapshot as JSON")
+    queue_logs = queue_subparsers.add_parser("logs", help="Show queue event logs")
+    queue_logs.add_argument("--task", dest="task_id", type=int, help="Only show logs for one task")
+    queue_logs.add_argument("--limit", type=int, default=50, help="Number of recent events to show")
+    queue_logs.add_argument("--follow", "-f", action="store_true", help="Follow new events")
+    queue_logs.add_argument("--interval", type=float, default=1.0, help="Follow refresh interval in seconds")
+    queue_logs.add_argument("--verbose", action="store_true", help="Print event payload summary")
+    queue_logs.add_argument("--jsonl", action="store_true", help="Print events as JSON Lines")
+    queue_subparsers.add_parser("pause", help="Pause local queue after current task")
+    queue_subparsers.add_parser("resume", help="Resume local queue")
+    queue_subparsers.add_parser("stop-after-current", help="Stop queue runner after current task")
+    queue_subparsers.add_parser("cancel-current", help="Request cancelling current running task")
+    queue_retry = queue_subparsers.add_parser("retry", help="Retry failed queue tasks")
+    queue_retry_target = queue_retry.add_mutually_exclusive_group(required=True)
+    queue_retry_target.add_argument("task_id", nargs="?", type=int, help="Task id to retry")
+    queue_retry_target.add_argument("--failed", action="store_true", help="Retry all failed/interrupted tasks")
+    queue_skip = queue_subparsers.add_parser("skip", help="Skip a pending queue task")
+    queue_skip.add_argument("task_id", type=int, help="Task id to skip")
+    queue_remove = queue_subparsers.add_parser("remove", help="Remove a finished queue task")
+    queue_remove.add_argument("task_id", type=int, help="Task id to remove")
+    queue_clear = queue_subparsers.add_parser("clear", help="Clear finished queue tasks")
+    queue_clear.add_argument("--completed", action="store_true", help="Clear completed tasks")
+    queue_run = queue_subparsers.add_parser("run", help="Run pending tasks in foreground")
+    queue_run.add_argument("--dry-run", action="store_true", help="Do not call remote services")
+    queue_run.add_argument("--fail-fast", action="store_true", help="Stop on first failed task")
+
+    daemon_parser = subparsers.add_parser("daemon", help="Manage local queue daemon")
+    daemon_subparsers = daemon_parser.add_subparsers(dest="daemon_command", required=True)
+    daemon_start = daemon_subparsers.add_parser("start", help="Start local queue daemon")
+    daemon_start.add_argument("--dry-run", action="store_true", help="Run daemon tasks without remote services")
+    daemon_start.add_argument("--interval", type=float, default=2.0, help="Polling interval in seconds")
+    daemon_subparsers.add_parser("stop", help="Stop local queue daemon")
+    daemon_subparsers.add_parser("status", help="Show local queue daemon status")
+    daemon_run = daemon_subparsers.add_parser("run", help="Run local queue daemon in foreground")
+    daemon_run.add_argument("--dry-run", action="store_true", help="Run daemon tasks without remote services")
+    daemon_run.add_argument("--once", action="store_true", help="Exit after one idle polling round")
+    daemon_run.add_argument("--interval", type=float, default=2.0, help="Polling interval in seconds")
+
     return parser
 
 
@@ -626,6 +1488,11 @@ def main() -> int:
     signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
     parser = build_parser()
     args = parser.parse_args()
+
+    if args.command == "queue":
+        return _run_queue_command(args)
+    if args.command == "daemon":
+        return _run_daemon_command(args)
 
     if args.output_prefix and len(args.inputs) != 1:
         parser.error("--output-prefix 只允许在单文件输入时使用")
@@ -646,7 +1513,13 @@ def main() -> int:
         cfg = copy.deepcopy(config)
         _apply_cli_overrides(cfg, args)
         prefix = _resolve_prefix(input_path, args)
-        code = run_one(args.command, input_path, prefix, cfg, dry_run=args.dry_run)
+        workflow_task = WorkflowTask(
+            task_type=args.command,
+            input_path=input_path,
+            output_prefix=prefix,
+            dry_run=args.dry_run,
+        )
+        code = run_workflow_task(workflow_task, cfg, runner=run_one)
         if code != 0:
             failures.append((input_path, code))
             if args.fail_fast:

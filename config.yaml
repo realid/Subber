@@ -40,7 +40,7 @@ demucs:
 translate:
   # OpenAI-compatible Chat Completions provider — external server.
   api:
-    base_url: "http://<translate-server>:8081/v1"
-    model: "<model-alias>"
-    api_key: "test"
+    base_url: "http://192.168.6.8:8000/v1"
+    model: "deepseek-v4-flash"
+    api_key: "dsv4-local"
     stream: true

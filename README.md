@@ -54,9 +54,9 @@ Demucs 可用 `--demucs off|fast|best|custom` 或 `DEMUCS_MODE=off|fast|best|cus
 ```yaml
 translate:
   api:
-    base_url: "http://192.168.1.6:8081/v1"
-    model: "sakura-galtransl-14b"
-    api_key: "test"
+    base_url: "http://192.168.6.8:8000/v1"
+    model: "deepseek-v4-flash"
+    api_key: "dsv4-local"
     stream: true
     ctx: 32768
 ```

@@ -6,6 +6,9 @@ from subber.remote_whisper_client import (
     queue_description,
     segment_description,
     select_endpoint,
+    upload_progress_event,
+    workflow_progress_event,
+    workflow_stage_for_state,
 )
 
 
@@ -49,6 +52,34 @@ class RemoteWhisperClientTest(unittest.TestCase):
 
         self.assertNotEqual(base, changed_endpoint)
         self.assertNotEqual(base, changed_param)
+
+    def test_workflow_progress_event_maps_remote_state(self) -> None:
+        state = {
+            "state": "running",
+            "stage": "transcribing",
+            "percent": 42,
+            "segment_index": 2,
+            "segment_total": 5,
+        }
+
+        event = workflow_progress_event("pipeline", "job-1", state)
+
+        self.assertEqual(event["type"], "workflow_event")
+        self.assertEqual(event["stage"], "transcribe")
+        self.assertEqual(event["progress"], 42)
+        self.assertEqual(event["payload"]["remote_job_id"], "job-1")
+
+    def test_workflow_stage_for_demucs_remains_remote_audio(self) -> None:
+        self.assertEqual(
+            workflow_stage_for_state("demucs", {"state": "running", "stage": "separating"}),
+            "remote_audio",
+        )
+
+    def test_upload_progress_event(self) -> None:
+        event = upload_progress_event(50, 200)
+
+        self.assertEqual(event["stage"], "remote_audio")
+        self.assertEqual(event["progress"], 25)
 
 
 if __name__ == "__main__":
