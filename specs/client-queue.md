@@ -186,6 +186,7 @@ CREATE TABLE tasks (
 `status`：
 
 - `pending`
+- `translate_pending`
 - `running`
 - `paused`
 - `completed`
@@ -312,6 +313,30 @@ Queue
 - queue runner 解析 JSONL，写入 `tasks.stage`、`tasks.progress`、`tasks.remote_job_id` 和 `events`。
 - `queue watch` 只读取 SQLite 快照，不直接访问远端音频服务。
 
+### 跨任务流水线
+
+queue runner 维护两个资源槽：
+
+- `audio`: 执行 `demucs`、`transcribe`，以及 `run` 的音频处理与听译部分。
+- `translate`: 执行 `translate`，以及 `run` 的字幕翻译部分。
+
+`run` 任务输入视频/音频时不再一次性占用完整工作流。音频阶段成功后，任务状态变为 `translate_pending`，`stage=translate`，音频槽可以继续消费下一条任务；翻译槽会在可用时消费该任务生成 `*.zh.srt`。
+
+示例：
+
+```text
+任务 A: running/transcribe      -> translate_pending/translate -> running/translate -> completed
+任务 B: pending                -> running/prepare_audio       -> ...
+```
+
+默认资源并发：
+
+- 同一时间最多 1 个 audio 阶段，避免多个 Whisper/Demucs 任务抢远端音频服务。
+- 同一时间最多 1 个 translate 阶段，避免多个翻译任务抢同一个 LLM 服务。
+- audio 和 translate 可以同时运行，因为它们通常对应不同服务器。
+
+翻译失败重试时，如果失败阶段是 `translate`，任务会回到 `translate_pending`，复用已有 `*.ja.srt`。
+
 `queue logs` 从 SQLite `events` 表读取结构化事件，相当于队列模式下的轻量 UI 日志：
 
 ```text
@@ -403,9 +428,9 @@ daemon 日志：
 
 ## 不做的事情
 
-第一版不做：
+当前不做：
 
-- 多 worker 并发。
+- 同类资源多 worker 并发。
 - 优先级。
 - 任务任意重排。
 - Web UI。

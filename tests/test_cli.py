@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -15,6 +16,7 @@ from subber.cli import (
     _validate_task_input,
     build_parser,
     main,
+    run_one,
 )
 from subber.config import Config
 
@@ -389,6 +391,83 @@ class CliParserTest(unittest.TestCase):
                 event_names = [str(event["event"]) for event in events]
                 self.assertIn("cancel_requested", event_names)
                 self.assertIn("task_cancelled", event_names)
+
+    def test_queue_run_marks_system_exit_failed(self) -> None:
+        from subber import queue_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_path = root / "input.wav"
+            input_path.write_bytes(b"fake")
+            db_path = str(root / "queue.db")
+            with patch.dict("os.environ", {"SUBBER_QUEUE_DB": db_path}):
+                with patch("sys.argv", [
+                    "subber", "queue", "add", "--task", "transcribe", "--output-dir", str(root),
+                    str(input_path),
+                ]):
+                    self.assertEqual(_run_main_quietly(), 0)
+                with patch("subber.cli.run_workflow_task", side_effect=SystemExit(1)):
+                    with patch("sys.argv", ["subber", "queue", "run"]):
+                        self.assertEqual(_run_main_quietly(), 3)
+
+                task = queue_store.list_tasks()[0]
+                self.assertEqual(task["status"], "failed")
+                self.assertEqual(task["error"], "exit 1")
+
+    def test_queue_run_pipelines_audio_and_translate_workers(self) -> None:
+        from subber import queue_store
+        from subber.workflow import WorkflowEvent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = root / "a.wav"
+            second = root / "b.wav"
+            first.write_bytes(b"fake")
+            second.write_bytes(b"fake")
+            db_path = str(root / "queue.db")
+            translate_started = threading.Event()
+            second_audio_started = threading.Event()
+            translate_saw_audio = []
+
+            def fake_run_workflow_task(workflow_task, cfg, *, runner, on_event=None):
+                if workflow_task.task_type == "transcribe":
+                    if Path(workflow_task.output_prefix).name == "b":
+                        second_audio_started.set()
+                    if on_event is not None:
+                        on_event(WorkflowEvent("transcribe", "fake transcribe", 100, {}))
+                    Path(f"{workflow_task.output_prefix}.ja.srt").write_text(
+                        "1\n00:00:01,000 --> 00:00:02,000\nありがとう\n",
+                        encoding="utf-8",
+                    )
+                    return 0
+                if workflow_task.task_type == "translate":
+                    translate_started.set()
+                    translate_saw_audio.append(second_audio_started.wait(timeout=2))
+                    if on_event is not None:
+                        on_event(WorkflowEvent("translate", "fake translate", 100, {}))
+                    Path(f"{workflow_task.output_prefix}.zh.srt").write_text(
+                        "1\n00:00:01,000 --> 00:00:02,000\n谢谢\n",
+                        encoding="utf-8",
+                    )
+                    return 0
+                return 3
+
+            with patch.dict("os.environ", {"SUBBER_QUEUE_DB": db_path}):
+                with patch("sys.argv", [
+                    "subber", "queue", "add", "--task", "run", "--output-dir", str(root),
+                    str(first), str(second),
+                ]):
+                    self.assertEqual(_run_main_quietly(), 0)
+                with patch("subber.cli.run_workflow_task", side_effect=fake_run_workflow_task):
+                    with patch("sys.argv", ["subber", "queue", "run"]):
+                        self.assertEqual(_run_main_quietly(), 0)
+
+                tasks = queue_store.list_tasks()
+                self.assertEqual([task["status"] for task in tasks], ["completed", "completed"])
+                self.assertTrue(translate_started.is_set())
+                self.assertIn(True, translate_saw_audio)
+                first_events = [str(event["event"]) for event in queue_store.list_events(task_id=int(tasks[0]["id"]))]
+                self.assertIn("translate_pending", first_events)
 
     def test_daemon_status_stopped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

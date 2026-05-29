@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import copy
 import json
 import os
@@ -766,14 +767,17 @@ def _queue_retry(args: argparse.Namespace) -> int:
         if status not in retryable:
             _fail(f"任务 {task_id} 当前状态不可重试: {status}")
             return 2
+        retry_status = "translate_pending" if (
+            str(task["task_type"]) == "run" and str(task.get("stage") or "") == "translate"
+        ) else "pending"
         queue_store.update_task(
             task_id,
-            status="pending",
-            stage=None,
+            status=retry_status,
+            stage="translate" if retry_status == "translate_pending" else None,
             progress=None,
             error=None,
             remote_job_id=None,
-            started_at=None,
+            started_at=None if retry_status == "pending" else task.get("started_at"),
             finished_at=None,
         )
         queue_store.append_event(
@@ -781,7 +785,7 @@ def _queue_retry(args: argparse.Namespace) -> int:
             task_id=task_id,
             level="info",
             event="retry",
-            message="task reset to pending",
+            message=f"task reset to {retry_status}",
         )
         changed += 1
     _ok(f"已重试 {changed} 个任务")
@@ -875,6 +879,216 @@ def _queue_mark_interrupted() -> None:
         )
 
 
+def _queue_task_needs_audio(task: dict[str, object]) -> bool:
+    task_type = str(task["task_type"])
+    kind = detect_input(str(task["input_path"]))
+    if task_type in {"demucs", "transcribe"}:
+        return True
+    return task_type == "run" and kind != "srt"
+
+
+def _queue_task_needs_translate(task: dict[str, object]) -> bool:
+    task_type = str(task["task_type"])
+    kind = detect_input(str(task["input_path"]))
+    return task_type == "translate" or (task_type == "run" and kind == "srt")
+
+
+def _queue_next_audio_task() -> dict[str, object] | None:
+    for task in queue_store.list_tasks(status="pending"):
+        if _queue_task_needs_audio(task):
+            return task
+    return None
+
+
+def _queue_next_translate_task() -> dict[str, object] | None:
+    translate_pending = queue_store.list_tasks(status="translate_pending")
+    if translate_pending:
+        return translate_pending[0]
+    for task in queue_store.list_tasks(status="pending"):
+        if _queue_task_needs_translate(task):
+            return task
+    return None
+
+
+def _queue_has_work() -> bool:
+    return bool(queue_store.list_tasks(status="pending") or queue_store.list_tasks(status="translate_pending"))
+
+
+def _queue_stage_input(task: dict[str, object], stage_kind: str) -> str:
+    if stage_kind == "translate" and str(task["status"]) == "translate_pending":
+        return f"{task['output_prefix']}.ja.srt"
+    return str(task["input_path"])
+
+
+def _queue_stage_task_type(task: dict[str, object], stage_kind: str) -> str:
+    if stage_kind == "audio" and str(task["task_type"]) == "run":
+        return "transcribe"
+    if stage_kind == "translate":
+        return "translate"
+    return str(task["task_type"])
+
+
+def _queue_claim_task(task: dict[str, object], stage_kind: str) -> None:
+    task_id = int(task["id"])
+    input_path = _queue_stage_input(task, stage_kind)
+    stage = "translate" if stage_kind == "translate" else "prepare_audio"
+    event = "translate_start" if stage_kind == "translate" else "task_start"
+    message = input_path if stage_kind == "audio" else f"translate {input_path}"
+    _info(f"执行队列任务 {task_id} [{stage_kind}]: {input_path}")
+    fields: dict[str, object] = {
+        "status": "running",
+        "stage": stage,
+        "progress": None,
+        "error": None,
+    }
+    if task.get("started_at") is None:
+        fields["started_at"] = time.time()
+    queue_store.update_task(task_id, **fields)
+    queue_store.append_event(
+        run_id=str(task["run_id"]),
+        task_id=task_id,
+        level="info",
+        event=event,
+        message=message,
+        payload={"queue_stage": stage_kind},
+    )
+
+
+def _queue_execute_stage(task: dict[str, object], stage_kind: str, args: argparse.Namespace) -> tuple[int, int]:
+    task_id = int(task["id"])
+    input_path = _queue_stage_input(task, stage_kind)
+    output_prefix = str(task["output_prefix"])
+    cfg = copy.deepcopy(config)
+    _apply_cli_overrides(cfg, _queue_task_args(task))
+
+    def on_event(event: WorkflowEvent) -> None:
+        if queue_store.get_control("cancel_current", "false") == "true":
+            queue_store.append_event(
+                run_id=str(task["run_id"]),
+                task_id=task_id,
+                level="warning",
+                event="cancel_requested",
+                message=f"cancel at stage {event.stage}",
+                payload=event.payload,
+            )
+            raise _QueueTaskCancelled(f"cancelled at stage {event.stage}")
+        queue_store.update_task(task_id, stage=event.stage, progress=event.progress)
+        payload = dict(event.payload)
+        payload.setdefault("queue_stage", stage_kind)
+        queue_store.append_event(
+            run_id=str(task["run_id"]),
+            task_id=task_id,
+            level="info",
+            event=event.stage,
+            message=event.message,
+            payload=payload,
+        )
+
+    workflow_task = WorkflowTask(
+        task_type=_queue_stage_task_type(task, stage_kind),
+        input_path=input_path,
+        output_prefix=output_prefix,
+        dry_run=args.dry_run,
+    )
+    try:
+        if args.dry_run and stage_kind == "translate" and not Path(input_path).exists():
+            on_event(WorkflowEvent("translate", "计划翻译", 0, {"input": input_path, "output": f"{output_prefix}.zh.srt"}))
+            on_event(WorkflowEvent("done", "dry-run 完成", 100, {}))
+            code = 0
+            error = ""
+            cancelled = False
+        else:
+            code = run_workflow_task(workflow_task, cfg, runner=run_one, on_event=on_event)
+    except _QueueTaskCancelled as exc:
+        code = 130
+        error = str(exc)
+        cancelled = True
+    except SystemExit as exc:
+        try:
+            code = int(exc.code)
+        except (TypeError, ValueError):
+            code = 3
+        error = f"exit {code}"
+        cancelled = False
+    except Exception as exc:
+        code = 3
+        error = str(exc) or type(exc).__name__
+        cancelled = False
+    else:
+        error = ""
+        cancelled = False
+
+    if cancelled:
+        queue_store.set_control("cancel_current", "false")
+        queue_store.update_task(
+            task_id,
+            status="cancelled",
+            stage=None,
+            progress=None,
+            error=error,
+            finished_at=time.time(),
+        )
+        queue_store.append_event(
+            run_id=str(task["run_id"]),
+            task_id=task_id,
+            level="warning",
+            event="task_cancelled",
+            message=error,
+            payload={"queue_stage": stage_kind},
+        )
+    elif code == 0 and stage_kind == "audio" and str(task["task_type"]) == "run":
+        queue_store.update_task(
+            task_id,
+            status="translate_pending",
+            stage="translate",
+            progress=0,
+            error=None,
+        )
+        queue_store.append_event(
+            run_id=str(task["run_id"]),
+            task_id=task_id,
+            level="info",
+            event="translate_pending",
+            message=f"{output_prefix}.ja.srt",
+            payload={"queue_stage": "translate"},
+        )
+    elif code == 0:
+        queue_store.update_task(
+            task_id,
+            status="completed",
+            stage="done",
+            progress=100,
+            error=None,
+            finished_at=time.time(),
+        )
+        queue_store.append_event(
+            run_id=str(task["run_id"]),
+            task_id=task_id,
+            level="info",
+            event="task_complete",
+            message=input_path,
+            payload={"queue_stage": stage_kind},
+        )
+    else:
+        queue_store.update_task(
+            task_id,
+            status="failed",
+            stage="translate" if stage_kind == "translate" else None,
+            progress=None,
+            error=error or f"exit {code}",
+            finished_at=time.time(),
+        )
+        queue_store.append_event(
+            run_id=str(task["run_id"]),
+            task_id=task_id,
+            level="error",
+            event="task_failed",
+            message=error or f"exit {code}",
+            payload={"queue_stage": stage_kind},
+        )
+    return task_id, 0 if cancelled else code
+
+
 def _queue_run(args: argparse.Namespace) -> int:
     _queue_mark_interrupted()
     if queue_store.get_control("paused", "false") == "true":
@@ -883,147 +1097,72 @@ def _queue_run(args: argparse.Namespace) -> int:
 
     failures = 0
     processed = 0
-    while True:
-        pending = queue_store.list_tasks(status="pending")
-        if not pending:
-            if processed == 0:
-                _info("没有待处理任务")
-            break
-        task = pending[0]
-        processed += 1
-        task_id = int(task["id"])
-        task_type = str(task["task_type"])
-        input_path = str(task["input_path"])
-        output_prefix = str(task["output_prefix"])
-        _info(f"执行队列任务 {task_id}: {input_path}")
-        queue_store.update_task(
-            task_id,
-            status="running",
-            stage="prepare_audio",
-            progress=None,
-            error=None,
-            started_at=time.time(),
-        )
-        queue_store.append_event(
-            run_id=str(task["run_id"]),
-            task_id=task_id,
-            level="info",
-            event="task_start",
-            message=input_path,
-        )
+    stop_requested = False
+    futures: dict[concurrent.futures.Future[tuple[int, int]], str] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+        while True:
+            if queue_store.get_control("paused", "false") == "true":
+                _info("队列已暂停")
+                stop_requested = True
+            if queue_store.get_control("daemon_stop", "false") == "true":
+                stop_requested = True
 
-        cfg = copy.deepcopy(config)
-        _apply_cli_overrides(cfg, _queue_task_args(task))
+            active_stages = set(futures.values())
+            if not stop_requested and "audio" not in active_stages:
+                task = _queue_next_audio_task()
+                if task is not None:
+                    _queue_claim_task(task, "audio")
+                    futures[executor.submit(_queue_execute_stage, task, "audio", args)] = "audio"
+                    processed += 1
+            active_stages = set(futures.values())
+            if not stop_requested and "translate" not in active_stages:
+                task = _queue_next_translate_task()
+                if task is not None:
+                    _queue_claim_task(task, "translate")
+                    futures[executor.submit(_queue_execute_stage, task, "translate", args)] = "translate"
+                    processed += 1
 
-        def on_event(event: WorkflowEvent) -> None:
-            if queue_store.get_control("cancel_current", "false") == "true":
-                queue_store.append_event(
-                    run_id=str(task["run_id"]),
-                    task_id=task_id,
-                    level="warning",
-                    event="cancel_requested",
-                    message=f"cancel at stage {event.stage}",
-                    payload=event.payload,
-                )
-                raise _QueueTaskCancelled(f"cancelled at stage {event.stage}")
-            queue_store.update_task(task_id, stage=event.stage, progress=event.progress)
-            queue_store.append_event(
-                run_id=str(task["run_id"]),
-                task_id=task_id,
-                level="info",
-                event=event.stage,
-                message=event.message,
-                payload=event.payload,
-            )
+            if not futures:
+                if not _queue_has_work():
+                    if processed == 0:
+                        _info("没有待处理任务")
+                    break
+                if stop_requested:
+                    break
+                time.sleep(0.2)
+                continue
 
-        workflow_task = WorkflowTask(
-            task_type=task_type,
-            input_path=input_path,
-            output_prefix=output_prefix,
-            dry_run=args.dry_run,
-        )
-        try:
-            code = run_workflow_task(workflow_task, cfg, runner=run_one, on_event=on_event)
-        except _QueueTaskCancelled as exc:
-            code = 130
-            error = str(exc)
-            cancelled = True
-        except Exception as exc:
-            code = 3
-            error = str(exc) or type(exc).__name__
-            cancelled = False
-        else:
-            error = ""
-            cancelled = False
+            done, _pending = concurrent.futures.wait(
+                futures,
+                timeout=0.2,
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            for future in done:
+                futures.pop(future)
+                try:
+                    _task_id, code = future.result()
+                except Exception as exc:
+                    code = 3
+                    _warn(f"队列 worker 异常: {exc}")
+                if code != 0:
+                    failures += 1
+                    if args.fail_fast:
+                        stop_requested = True
+                if queue_store.get_control("stop_after_current", "false") == "true":
+                    queue_store.set_control("stop_after_current", "false")
+                    _info("当前阶段结束，队列停止")
+                    stop_requested = True
+                if queue_store.get_control("cancel_current", "false") == "true":
+                    queue_store.set_control("cancel_current", "false")
 
-        if cancelled:
-            queue_store.set_control("cancel_current", "false")
-            queue_store.update_task(
-                task_id,
-                status="cancelled",
-                stage=None,
-                progress=None,
-                error=error,
-                finished_at=time.time(),
-            )
-            queue_store.append_event(
-                run_id=str(task["run_id"]),
-                task_id=task_id,
-                level="warning",
-                event="task_cancelled",
-                message=error,
-            )
-        elif code == 0:
-            queue_store.update_task(
-                task_id,
-                status="completed",
-                stage="done",
-                progress=100,
-                error=None,
-                finished_at=time.time(),
-            )
-            queue_store.append_event(
-                run_id=str(task["run_id"]),
-                task_id=task_id,
-                level="info",
-                event="task_complete",
-                message=input_path,
-            )
-        else:
-            failures += 1
-            queue_store.update_task(
-                task_id,
-                status="failed",
-                stage=None,
-                progress=None,
-                error=error or f"exit {code}",
-                finished_at=time.time(),
-            )
-            queue_store.append_event(
-                run_id=str(task["run_id"]),
-                task_id=task_id,
-                level="error",
-                event="task_failed",
-                message=error or f"exit {code}",
-            )
-            if args.fail_fast:
-                return code or 3
-
-        if queue_store.get_control("stop_after_current", "false") == "true":
-            queue_store.set_control("stop_after_current", "false")
-            _info("当前任务结束，队列停止")
-            break
-        if queue_store.get_control("paused", "false") == "true":
-            _info("队列已暂停")
-            break
-        if queue_store.get_control("cancel_current", "false") == "true":
-            queue_store.set_control("cancel_current", "false")
+            if stop_requested and not futures:
+                break
 
     return 3 if failures else 0
 
 
 def _queue_has_pending() -> bool:
-    return bool(queue_store.list_tasks(status="pending"))
+    return _queue_has_work()
 
 
 def _daemon_loop(args: argparse.Namespace) -> int:

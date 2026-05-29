@@ -13,7 +13,7 @@ SCHEMA_VERSION = 1
 RUN_STATUSES = {"pending", "running", "paused", "completed", "failed", "stopped", "interrupted"}
 TASK_TYPES = {"run", "demucs", "transcribe", "translate"}
 TASK_STATUSES = {
-    "pending", "running", "paused", "completed", "failed", "cancelled", "skipped", "interrupted",
+    "pending", "translate_pending", "running", "paused", "completed", "failed", "cancelled", "skipped", "interrupted",
 }
 TASK_STAGES = {None, "prepare_audio", "remote_audio", "transcribe", "translate", "done"}
 
